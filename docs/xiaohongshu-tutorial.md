@@ -359,7 +359,7 @@ Jellyfin 后台扫到新文件，去 TMDB 查《沙丘2》，补上海报、简�
 
 整套东西我整理成了一个 AI 可执行的部署 Skill——你把文件喂给 Claude Code / Codex / Cursor 这类工具，它能照着一步步把环境搭起来，每步都有验收命令。
 
-仓库地址：[待填]
+仓库地址：https://github.com/cuteyuchen/pan-media-pipeline
 
 里面包含：
 - 完整的部署文档（从装 Docker 到电视能播）
