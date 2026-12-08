@@ -1,0 +1,53 @@
+services:
+  alist:
+    image: xhofe/alist:latest          # 或 openlistteam/openlist:latest
+    container_name: nas-alist
+    restart: unless-stopped
+    ports:
+      - "5244:5244"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=022
+      - TZ=Asia/Shanghai
+    volumes:
+      - /srv/nas/appdata/alist:/opt/alist/data
+      - /srv/backups/nas:/mount/nas:rslave
+
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: nas-jellyfin
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    environment:
+      - TZ=Asia/Shanghai
+      - JELLYFIN_PublishedServerUrl=http://192.168.1.13:8096
+    volumes:
+      - /srv/nas/appdata/jellyfin/config:/config
+      - /srv/nas/appdata/jellyfin/cache:/cache
+      # 网盘挂载点 —— rslave 必加，否则容器感知不到 rclone 挂载变化
+      - /srv/backups/nas/quark:/media/quark:ro,rslave
+      # 本地下载目录（可选兜底，没有就删掉这三行）
+      - /srv/backups/nas/movies:/media/movies:ro
+      - /srv/backups/nas/tvshows:/media/tvshows:ro
+      - /srv/backups/nas/variety:/media/variety:ro
+    # 硬解（有核显才加，gid 用 getent group render / video 查）
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "993"
+      - "44"
+    extra_hosts:
+      # 国内 TMDB 被 DNS 污染，写死 IP 否则刮削永远失败
+      - "api.themoviedb.org:65.8.20.106"
+      - "api.tmdb.org:65.8.20.106"
+      - "image.tmdb.org:143.244.49.183"
+
+  # 可选：资源搜索聚合
+  # pansou:
+  #   image: ghcr.io/fish2018/pansou:latest
+  #   container_name: pansou
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:8888:80"

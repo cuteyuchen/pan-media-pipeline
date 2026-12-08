@@ -1,0 +1,18 @@
+# 凭据与运行时数据 —— 一律不入库
+.env
+.env.*
+!.env.example
+config/
+cookies.json
+cookie.txt
+*.conf
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# 系统
+.DS_Store

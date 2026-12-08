@@ -1,0 +1,26 @@
+[Unit]
+Description=Rclone Mount Alist Quark Video (VFS Full Cache)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/rclone mount alist: /srv/backups/nas/quark \
+  --config /root/.config/rclone/rclone.conf \
+  --allow-other \
+  --vfs-cache-mode full \
+  --cache-dir /srv/backups/nas/vfs_cache \
+  --rc --rc-no-auth --rc-addr 127.0.0.1:5572 \
+  --vfs-read-ahead 2G \
+  --vfs-cache-max-size 50G \
+  --vfs-cache-max-age 48h \
+  --vfs-cache-poll-interval 1m \
+  --buffer-size 64M \
+  --vfs-read-chunk-size 32M \
+  --vfs-read-chunk-size-limit 2G
+ExecStop=/bin/fusermount -uz /srv/backups/nas/quark
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

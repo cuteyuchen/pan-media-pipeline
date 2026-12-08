@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""
+quark-media —— 网盘影视「搜索 → 转存 → 入库 → 播放」一体化 CLI
+
+链路：资源搜索聚合 → 夸克分享链接校验 → 夸克转存 → Alist 缓存刷新
+      → rclone VFS 刷新 → Jellyfin 媒体库扫描
+
+设计要点（踩过的坑都在这）：
+1. 必须跑在**家庭宽带原生 IP** 上。云服务器机房 IP 调夸克 API 极易触发阿里风控，
+   Cookie 被踢、账号被限。本项目所有操作都在家宽机器上执行。
+2. 所有凭据走环境变量，禁止硬编码进代码（原版踩过这个坑）。
+3. 转存后必须三级联动刷新，否则 Jellyfin 看不到新文件。
+
+用法：
+    quark_media.py status
+    quark_media.py search "沙丘"
+    quark_media.py save <share_url|share_id> [提取码] [目标目录] [--no-refresh]
+    quark_media.py refresh [目标目录]
+
+环境变量见 .env.example。
+"""
+import sys
+import os
+import json
+import re
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+import requests
+
+# ---------------------------------------------------------------------------
+# 配置目录：优先 QUARK_CONFIG_DIR，其次脚本同级 config/，最后 ~/.quark_config
+# ---------------------------------------------------------------------------
+DEFAULT_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+if "QUARK_CONFIG_DIR" not in os.environ:
+    if DEFAULT_CONFIG_DIR.exists():
+        os.environ["QUARK_CONFIG_DIR"] = str(DEFAULT_CONFIG_DIR)
+    else:
+        user_config = Path.home() / ".quark_config"
+        os.environ["QUARK_CONFIG_DIR"] = str(
+            user_config if user_config.exists() else DEFAULT_CONFIG_DIR
+        )
+
+from quark_client import QuarkClient  # noqa: E402  pip install quarkpan
+
+# ---------------------------------------------------------------------------
+# 下游服务地址（全部走本机回环，不暴露公网）
+# ---------------------------------------------------------------------------
+ALIST_URL = os.getenv("ALIST_URL", "http://127.0.0.1:5244")
+ALIST_USER = os.getenv("ALIST_USER", "admin")
+ALIST_PASS = os.getenv("ALIST_PASS", "")
+ALIST_QUARK_MOUNT = os.getenv("ALIST_QUARK_MOUNT", "/夸克网盘")
+
+RCLONE_RC_URL = os.getenv("RCLONE_RC_URL", "http://127.0.0.1:5572")
+
+JELLYFIN_URL = os.getenv("JELLYFIN_URL", "http://127.0.0.1:8096")
+JELLYFIN_API_KEY = os.getenv("JELLYFIN_API_KEY", "")
+
+# 资源搜索聚合服务（PanSou 兼容接口；自建或公共实例）
+PANSOU_URL = os.getenv("PANSOU_URL", "")
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+
+# ---------------------------------------------------------------------------
+# 出口 IP 审计：确认自己在跑家宽而不是机房
+# ---------------------------------------------------------------------------
+def get_public_ip_info() -> Dict[str, Any]:
+    for url in ("https://ipinfo.io/json", "https://api.ipify.org?format=json"):
+        try:
+            r = requests.get(url, timeout=5)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            continue
+    return {"ip": "unknown"}
+
+
+# ---------------------------------------------------------------------------
+# 1. 搜索：聚合多个网盘资源搜索源，提取夸克 share_id
+# ---------------------------------------------------------------------------
+def search_media(keyword: str, max_search: int = 30) -> List[Dict[str, Any]]:
+    """从 PanSou 兼容接口聚合搜索夸克分享链接。
+
+    注意：PanHunt 的 /api/search 自 2026 年起需要 AUTH_TOKEN，公开调用返回 401
+    （AUTH_TOKEN_MISSING）。所以这里统一走 PanSou 协议，你可以自建 PanSou
+    实例，或填一个可用的公共实例到 PANSOU_URL。
+    """
+    results: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    if not PANSOU_URL:
+        print(
+            "[warn] 未配置 PANSOU_URL，跳过自动搜索。\n"
+            "       你可以手动拿到夸克分享链接后直接执行 save 子命令。",
+            file=sys.stderr,
+        )
+        return results
+
+    # 关键词扩展：不带季/清晰度时补全常见后缀，提高命中率
+    kw_list = [keyword]
+    if not any(k in keyword for k in ["第", "季", "4k", "4K", "1080", "合集"]):
+        kw_list += [f"{keyword} 第", f"{keyword} 4K", f"{keyword} 1080P"]
+
+    for kw in kw_list:
+        try:
+            r = requests.get(
+                f"{PANSOU_URL.rstrip('/')}/api/search",
+                params={"kw": kw, "cloud_types": "quark"},
+                headers={"User-Agent": UA},
+                timeout=8,
+            )
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            # PanSou 返回 merged_by_type.quark[]
+            items = (
+                data.get("data", {}).get("merged_by_type", {}).get("quark", [])
+                or data.get("merged_by_type", {}).get("quark", [])
+            )
+            for item in items[:max_search]:
+                url = item.get("url", "")
+                m = re.search(r"/s/([a-zA-Z0-9]+)", url)
+                if not m:
+                    continue
+                sid = m.group(1)
+                if sid in seen:
+                    continue
+                seen.add(sid)
+                results.append(
+                    {
+                        "share_id": sid,
+                        "url": f"https://pan.quark.cn/s/{sid}",
+                        "pwd": item.get("password", "") or "",
+                        "note": item.get("note", "") or "",
+                        "source": "pansou",
+                    }
+                )
+            if len(results) >= max_search:
+                break
+        except Exception:
+            continue
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 2. 校验 + 排序：直接问夸克「这个分享还活着吗、里面有什么」
+# ---------------------------------------------------------------------------
+def verify_and_rank_shares(
+    shares: List[Dict[str, Any]], max_valid: int = 5
+) -> List[Dict[str, Any]]:
+    """逐个校验分享有效性，按体积排序，返回真实文件清单。
+
+    这一步是整个流程的关键：搜索结果里大量是失效链接、空目录、几十 MB 的
+    引流假视频。必须真实调 get_share_token + get_share_info 才能过滤。
+    """
+    client = QuarkClient(auto_login=False)
+    verified: List[Dict[str, Any]] = []
+
+    for item in shares:
+        sid = item["share_id"]
+        pwd = item.get("pwd", "")
+        try:
+            token = client.shares.get_share_token(sid, pwd)
+            info = client.shares.get_share_info(sid, token)
+            share_meta = info.get("data", {}).get("share", {})
+            file_list = info.get("data", {}).get("list", [])
+            if not file_list:
+                continue  # 空分享 / 已取消
+
+            title = share_meta.get("title") or item.get("note") or sid
+            total_size = share_meta.get("size") or sum(
+                f.get("size", 0) for f in file_list
+            )
+            sorted_files = sorted(
+                file_list, key=lambda x: x.get("size", 0), reverse=True
+            )
+
+            verified.append(
+                {
+                    "share_id": sid,
+                    "url": item["url"],
+                    "pwd": pwd,
+                    "title": title,
+                    "file_count": len(file_list),
+                    "size_gb": round(total_size / (1024 ** 3), 2),
+                    "source": item.get("source", "unknown"),
+                    "sample_files": [
+                        {"name": f.get("file_name"), "size": f.get("size", 0)}
+                        for f in sorted_files[:5]
+                    ],
+                }
+            )
+            if len(verified) >= max_valid:
+                break
+        except Exception:
+            continue  # 失效 / 需提取码错误 / 被删，直接跳过
+
+    return verified
+
+
+# ---------------------------------------------------------------------------
+# 3. 目录：递归解析或创建 /视频/电影/xxx (2025) 这种多层路径
+# ---------------------------------------------------------------------------
+def resolve_or_create_folder(client: QuarkClient, folder_path: str) -> str:
+    parts = [p.strip() for p in folder_path.strip("/").split("/") if p.strip()]
+    if not parts:
+        return "0"
+
+    current_fid = "0"
+    for part in parts:
+        files = client.list_files(folder_id=current_fid, page=1, size=100)
+        found_fid = None
+        for f in files.get("data", {}).get("list", []):
+            if f.get("file_type") == 0 and f.get("file_name") == part:
+                found_fid = f.get("fid")
+                break
+
+        if found_fid:
+            current_fid = found_fid
+            continue
+
+        create_res = client.create_folder(folder_name=part, parent_id=current_fid)
+        created_fid = create_res.get("data", {}).get("fid") or create_res.get("fid")
+        if not created_fid:
+            # 并发或缓存导致的竞态，回查一次
+            files_after = client.list_files(folder_id=current_fid, page=1, size=100)
+            for f in files_after.get("data", {}).get("list", []):
+                if f.get("file_type") == 0 and f.get("file_name") == part:
+                    created_fid = f.get("fid")
+                    break
+        if not created_fid:
+            raise RuntimeError(
+                f"创建目录失败 '{part}' (parent={current_fid}): {create_res}"
+            )
+        current_fid = created_fid
+
+    return current_fid
+
+
+# ---------------------------------------------------------------------------
+# 4. 三级联动刷新：Alist 缓存 → rclone VFS → Jellyfin 扫描
+# ---------------------------------------------------------------------------
+def refresh_media_pipeline(target_folder: str = "视频") -> Dict[str, Any]:
+    """转存完成后必须调这个，否则新文件在 Jellyfin 里看不见。
+
+    为什么需要三层：
+    - Alist 有目录缓存，不刷新它自己都看不到新目录；
+    - rclone VFS 有 dir-cache-time，不刷新挂载点里就是空的；
+    - Jellyfin 只在库扫描时才去读文件系统。
+    """
+    report = {"alist": "not_run", "rclone": "not_run", "jellyfin": "not_run"}
+
+    # --- 4.1 Alist ---
+    try:
+        login = requests.post(
+            f"{ALIST_URL}/api/auth/login",
+            json={"username": ALIST_USER, "password": ALIST_PASS},
+            timeout=5,
+        )
+        if login.status_code == 200 and login.json().get("code") == 200:
+            token = login.json()["data"]["token"]
+            headers = {"Authorization": token, "Content-Type": "application/json"}
+            # 从挂载根开始逐层 refresh: true
+            cur = ALIST_QUARK_MOUNT
+            requests.post(
+                f"{ALIST_URL}/api/fs/list",
+                headers=headers,
+                json={"path": cur, "refresh": True},
+                timeout=10,
+            )
+            for part in [p for p in target_folder.strip("/").split("/") if p]:
+                cur += f"/{part}"
+                requests.post(
+                    f"{ALIST_URL}/api/fs/list",
+                    headers=headers,
+                    json={"path": cur, "refresh": True},
+                    timeout=10,
+                )
+            report["alist"] = "cache_refreshed"
+        else:
+            report["alist"] = f"auth_failed: {login.text[:120]}"
+    except Exception as e:
+        report["alist"] = f"error: {e}"
+
+    # --- 4.2 rclone VFS（需要 --rc --rc-addr 127.0.0.1:5572）---
+    try:
+        rc = requests.post(
+            f"{RCLONE_RC_URL}/vfs/refresh", json={"recursive": "true"}, timeout=10
+        )
+        report["rclone"] = (
+            "vfs_cache_purged" if rc.status_code == 200 else f"status_{rc.status_code}"
+        )
+    except Exception as e:
+        report["rclone"] = f"error: {e}"
+
+    # --- 4.3 Jellyfin ---
+    try:
+        jf = requests.post(
+            f"{JELLYFIN_URL}/Library/Refresh",
+            headers={"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"'},
+            timeout=5,
+        )
+        report["jellyfin"] = (
+            "library_scan_triggered" if jf.status_code in (200, 204) else f"status_{jf.status_code}"
+        )
+    except Exception as e:
+        report["jellyfin"] = f"error: {e}"
+
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 5. 转存
+# ---------------------------------------------------------------------------
+def save_share(
+    share_input: str,
+    pwd: str = "",
+    folder_name: str = "视频",
+    auto_refresh: bool = True,
+) -> Dict[str, Any]:
+    m = re.search(r"/s/([a-zA-Z0-9]+)", share_input)
+    share_id = m.group(1) if m else share_input.strip()
+
+    client = QuarkClient(auto_login=False)
+
+    target_fid = resolve_or_create_folder(client, folder_name)
+
+    token = client.shares.get_share_token(share_id, pwd)
+    info = client.shares.get_share_info(share_id, token)
+    file_list = info.get("data", {}).get("list", [])
+    if not file_list:
+        return {"success": False, "error": "分享中无有效文件或链接已失效"}
+
+    fids = [f["fid"] for f in file_list]
+    title = info.get("data", {}).get("share", {}).get("title") or share_id
+
+    save_res = client.shares.save_shared_files(
+        share_id=share_id,
+        token=token,
+        file_ids=fids,
+        target_folder_id=target_fid,
+        save_all=True,
+        wait_for_completion=True,  # 内部轮询 task，确保真正落盘
+    )
+
+    out = {
+        "success": True,
+        "share_id": share_id,
+        "title": title,
+        "target_folder": folder_name,
+        "target_fid": target_fid,
+        "file_count": len(file_list),
+        "save_result": save_res,
+        "pipeline_sync": None,
+    }
+
+    if auto_refresh:
+        out["pipeline_sync"] = refresh_media_pipeline(folder_name)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6. 健康检查
+# ---------------------------------------------------------------------------
+def get_status() -> Dict[str, Any]:
+    ip_info = get_public_ip_info()
+    client = QuarkClient(auto_login=False)
+    logged_in = client.is_logged_in()
+
+    def probe(url: str, method: str = "get") -> bool:
+        try:
+            r = getattr(requests, method)(url, timeout=3)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    return {
+        "exit_ip": ip_info.get("ip"),
+        "city": ip_info.get("city"),
+        "org": ip_info.get("org"),
+        "quark_logged_in": logged_in,
+        "quark_config_dir": os.environ.get("QUARK_CONFIG_DIR"),
+        "alist_online": probe(f"{ALIST_URL}/api/public/settings"),
+        "rclone_rc_online": probe(f"{RCLONE_RC_URL}/core/version", "post"),
+        "jellyfin_online": probe(f"{JELLYFIN_URL}/System/Info/Public"),
+    }
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(
+            "Usage: quark_media.py status | search <kw> | "
+            "save <share_id|url> [pwd] [folder] [--no-refresh] | refresh [folder]"
+        )
+        sys.exit(1)
+
+    cmd = sys.argv[1].lower()
+
+    if cmd == "search":
+        if len(sys.argv) < 3:
+            sys.exit("Error: 需要搜索关键词")
+        raw = search_media(sys.argv[2])
+        print(json.dumps(verify_and_rank_shares(raw), ensure_ascii=False, indent=2))
+
+    elif cmd == "save":
+        if len(sys.argv) < 3:
+            sys.exit("Error: 需要分享链接或 share_id")
+        args = [a for a in sys.argv[3:] if a != "--no-refresh"]
+        no_refresh = "--no-refresh" in sys.argv
+        pwd = args[0] if len(args) >= 1 else ""
+        folder = args[1] if len(args) >= 2 else "视频"
+        print(
+            json.dumps(
+                save_share(sys.argv[2], pwd, folder, not no_refresh),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+
+    elif cmd == "refresh":
+        folder = sys.argv[2] if len(sys.argv) > 2 else "视频"
+        print(json.dumps(refresh_media_pipeline(folder), ensure_ascii=False, indent=2))
+
+    elif cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False, indent=2))
+
+    else:
+        sys.exit(f"Unknown command: {cmd}")
