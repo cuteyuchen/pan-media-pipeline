@@ -690,3 +690,79 @@ WebDAV 填法（以 Alist 为例）：
 - [Jellyfin](https://github.com/jellyfin/jellyfin) — GPL-2.0，媒体服务器
 - [PanSou](https://github.com/fish2018/pansou) — MIT，网盘资源聚合搜索
 - TMDB — 刮削元数据来源
+
+---
+
+## 15. 附录：生态备选方案（全部经 GitHub API 核实，2026-12）
+
+如果你不想用本 skill 这套组合，或者想补功能，下面这些是真实存在且可用的替代品。
+**所有数据来自 `gh api repos/...` 实查，不是抄的二手资料。**
+
+### 15.1 网盘挂载与聚合
+
+| 项目 | 仓库 | Star | License | 最近提交 | 状态 |
+|---|---|---|---|---|---|
+| Alist | [AlistGo/alist](https://github.com/AlistGo/alist) | 50.5k | AGPL-3.0 | 2026-12-02 | 活跃 |
+| OpenList | [OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList) | 26.1k | AGPL-3.0 | 2026-12-08 | 活跃（Alist 分叉，推荐新项目） |
+| rclone | [rclone/rclone](https://github.com/rclone/rclone) | 61.6k | MIT | 2026-12-07 | 活跃 |
+
+> CloudDrive2 是**闭源商业软件**（免费版有功能限制），GitHub 上只有第三方镜像仓库，没有官方源码仓。需要它的「云盘秒传/秒开」特性可以单独评估，但不在开源方案范围内。
+
+### 15.2 夸克网盘自动化
+
+| 项目 | 仓库 | Star | License | 最新版 | 定位 |
+|---|---|---|---|---|---|
+| quarkpan | [lich0821/QuarkPan](https://github.com/lich0821/QuarkPan) | 164 | MIT | 1.0.5 (PyPI) | **本 skill 使用**。Python SDK，最底层、最灵活 |
+| quark-auto-save | [Cp0204/quark-auto-save](https://github.com/Cp0204/quark-auto-save) | 3.2k | AGPL-3.0 | v0.8.7 | 定时自动转存（订阅式），适合「追更」而非「点播」 |
+| SmartStrm | [Cp0204/SmartStrm](https://github.com/Cp0204/SmartStrm) | 810 | 未标注 | v0.5.1 | 生成 .strm 文件给 Emby/Jellyfin，省挂载 |
+
+> **选择建议**：要「一句话点播」用 quarkpan（本方案）；要「自动追剧订阅」用 quark-auto-save。两者不冲突。
+
+### 15.3 资源搜索聚合
+
+| 项目 | 仓库 | Star | License | 状态 |
+|---|---|---|---|---|
+| PanSou | [fish2018/pansou](https://github.com/fish2018/pansou) | 15.5k | MIT | 活跃（2026-10-12），**本 skill 使用** |
+
+> ⚠️ **PanHunt 已不可用**：`s.panhunt.com/api/search` 现在返回 `401 AUTH_TOKEN_MISSING`。GitHub 上也找不到对应的官方开源仓库（`PanHunt/panhunt` 返回 404）。老教程里的这个接口彻底废了。
+> Telegram 频道聚合类工具多为闭源/私域分发，无可靠公开仓库，不建议作为长期依赖。
+
+### 15.4 媒体库与刮削
+
+| 项目 | 仓库 | Star | License | 最新版 | 说明 |
+|---|---|---|---|---|---|
+| Jellyfin | [jellyfin/jellyfin](https://github.com/jellyfin/jellyfin) | 60.3k | GPL-2.0 | v12.4 | **本 skill 使用**，完全开源免费 |
+| Emby | [MediaBrowser/Emby](https://github.com/MediaBrowser/Emby) | — | GPL-2.0 | 停更 2024-03 | ⚠️ **现代 Emby 是闭源商业软件**，那个 GPL 仓库只是 2018 年前的开源快照，已废弃 |
+| tinyMediaManager | [tinymediamanager/tinymediamanager](https://github.com/tinymediamanager/tinymediamanager) | 8 | — | 2022-03 | 官方仓库近乎空壳，实际是闭源 Java 应用，用它的官网而非 GitHub |
+
+> **Jellyfin vs Emby**：Emby 已闭源且核心功能要付费（硬解、Cinema Mode）。Jellyfin 是它 2018 年的开源分叉，功能基本追平且全免费。**没有理由选 Emby。**
+
+### 15.5 一体化媒体自动化
+
+| 项目 | 仓库 | Star | License | 最新版 | 状态 |
+|---|---|---|---|---|---|
+| MoviePilot | [jxxghp/MoviePilot](https://github.com/jxxghp/MoviePilot) | 12.3k | GPL-3.0 | v3.3.2 (2026-12-07) | 活跃 |
+| CloudSaver | [jiangrui1994/CloudSaver](https://github.com/jiangrui1994/CloudSaver) | 9.5k | MIT | 滚动发布 | 活跃（2026-11-21） |
+
+> ⚠️ 注意仓库名：`xiangwushuo/CloudSaver` 和 `CloudSaver/CloudSaver` 都是 404，真实仓库是 **`jiangrui1994/CloudSaver`**。
+> ⚠️ **nas-tools 已死**：`jxxghp/nas-tools` 返回 404（作者删库），只有第三方 fork（如 `dezhishen/another-nas-tools`，已 archived）。**不要再用 nas-tools 教程。** 作者的重心已全部转到 MoviePilot。
+
+### 15.6 播放器客户端
+
+| 客户端 | 平台 | Jellyfin 直连 | WebDAV | 302 直链 | 价格 |
+|---|---|---|---|---|---|
+| Jellyfin 官方 | iOS/Android/TV/Web | ✅ 原生 | ❌ | 服务端决定 | 免费开源 |
+| VidHub | iOS/iPadOS/tvOS/macOS | ✅ | ✅ | ✅ | 免费版够用 |
+| Infuse | iOS/tvOS/macOS | ✅ | ✅ | ✅ | 杜比/高级音频需 Pro 订阅 |
+| Fileball | iOS/tvOS | ✅ | ✅ | ✅ | 买断 |
+| SenPlayer | iOS | ✅ | ✅ | ✅ | 买断 |
+| VLC | 全平台 | ❌ | ✅ | ✅ | 免费开源（兜底） |
+
+> 这些都是**闭源商业 App**，无法从 GitHub 核实版本。表格依据各 App 官方文档的功能说明，非 GitHub API 数据。
+
+### 15.7 一句话选型
+
+- **想省事、要开源、不想花钱** → 本 skill 这套（Alist/OpenList + rclone + Jellyfin + quarkpan）
+- **想自动追剧订阅** → 加 quark-auto-save 或上 MoviePilot
+- **想少配一层挂载** → 用 SmartStrm 生成 .strm 文件代替 rclone mount
+- **不要选** → Emby（闭源收费）、nas-tools（已删库）、PanHunt（接口失效）、CloudDrive2（闭源）
