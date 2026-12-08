@@ -301,9 +301,28 @@ def find_window(jf: Jellyfin, series_id: str, season: int, ep: int,
         log(f"[WARN] 在 S{season} 里找不到 E{ep}（已试绝对号/IndexNumber/季内号）")
         return []
 
+    # 季末要跨到下一季：本季切片不足 window+1 时，用全剧列表续上。
+    # 否则用户在季末连看，下一季第一集永远不进缓存——那恰好是最容易卡的地方。
+    tail = eps[start:start + window + 1]
+    if len(tail) < window + 1 and eps is not None:
+        try:
+            all_eps = jf.episodes(series_id)
+        except Exception:
+            all_eps = []
+        all_eps = [e for e in all_eps if e.get("IndexNumber") is not None]
+        all_eps.sort(key=lambda x: (x.get("ParentIndexNumber", 1), x.get("IndexNumber", 0)))
+        # 在全剧序列里找到当前集的位置，再往后切
+        pos = None
+        for i, e in enumerate(all_eps):
+            if e.get("Id") and e.get("Id") == tail[0].get("Id"):
+                pos = i
+                break
+        if pos is not None:
+            tail = all_eps[pos:pos + window + 1]
+
     targets: list[dict] = []
     seen: set[str] = set()
-    for e in eps[start:start + window + 1]:  # 含当前集
+    for e in tail:  # 含当前集
         path = _media_path(e, mount)
         if not path or path in seen:
             continue
@@ -318,6 +337,46 @@ def find_window(jf: Jellyfin, series_id: str, season: int, ep: int,
     return targets
 
 
+def _validate_cache_dir(cache_dir: Path) -> tuple[Path, Path]:
+    """校验缓存目录是不是 rclone 的 VFS 目录，返回 (cache_dir, meta_dir)。
+
+    这是一道**防删数据**的硬门禁。cleanup_ttl 会对 cache_dir 下所有超过 TTL
+    的文件执行 unlink，一旦 VFS_CACHE 配成上层目录（比如 /srv/backups/nas），
+    整盘媒体库会在一次巡检里被清空——实测该目录下有 1950 个文件 / 2450 GB。
+
+    rclone 的目录结构是固定的：
+        <base>/vfs/<remote>/        <- 数据块
+        <base>/vfsMeta/<remote>/    <- 元数据
+    所以同时要求三个条件，缺一即拒绝运行：
+      1. 目录名不能是 vfs / vfsMeta / base 本身这类容器目录
+      2. 父目录必须叫 vfs
+      3. 兄弟目录 vfsMeta/<同名> 必须存在
+
+    校验不过直接 sys.exit，宁可预取器不启动，也不能让它删掉真实文件。
+    """
+    p = cache_dir.resolve()
+    problems = []
+
+    if p.name in {"vfs", "vfsMeta", ""}:
+        problems.append(f"目录名 {p.name!r} 是 rclone 容器目录，不是具体 remote")
+    if p.parent.name != "vfs":
+        problems.append(f"父目录应为 'vfs'，实际是 {p.parent.name!r}")
+
+    meta = p.parent.parent / "vfsMeta" / p.name
+    if not meta.exists():
+        problems.append(f"配套 meta 目录不存在: {meta}")
+
+    if problems:
+        sys.exit(
+            f"[FATAL] VFS_CACHE 校验失败，拒绝执行 TTL 清理（防止误删真实文件）\n"
+            f"  当前值: {p}\n"
+            + "".join(f"  - {x}\n" for x in problems)
+            + "  正确示例: /srv/backups/nas/vfs_cache/vfs/alist\n"
+            f"  提示: 若你的 rclone remote 名不是 alist，把最后一段换成实际名字。"
+        )
+    return p, meta
+
+
 def cleanup_ttl(cache_dir: Path, max_age_hours: float,
                 meta_dir: Path | None = None) -> tuple[int, float]:
     """删除超过 TTL 未被访问的缓存文件。返回 (删除数, 释放GB)。
@@ -327,8 +386,8 @@ def cleanup_ttl(cache_dir: Path, max_age_hours: float,
     """
     if not cache_dir.exists():
         return 0, 0.0
-    if meta_dir is None:
-        meta_dir = cache_dir.parent.parent / "vfsMeta" / cache_dir.name
+    # 硬门禁：路径不像 rclone VFS 目录就直接退出，绝不静默删
+    cache_dir, meta_dir = _validate_cache_dir(cache_dir)
 
     now = time.time()
     limit = max_age_hours * 3600

@@ -163,6 +163,8 @@ def verify_and_rank_shares(
     """
     client = QuarkClient(auto_login=False)
     verified: List[Dict[str, Any]] = []
+    auth_errors = 0
+    net_errors = 0
 
     for item in shares:
         sid = item["share_id"]
@@ -179,6 +181,8 @@ def verify_and_rank_shares(
             total_size = share_meta.get("size") or sum(
                 f.get("size", 0) for f in file_list
             )
+            if not isinstance(total_size, (int, float)):
+                total_size = sum(f.get("size", 0) for f in file_list)
             sorted_files = sorted(
                 file_list, key=lambda x: x.get("size", 0), reverse=True
             )
@@ -200,8 +204,28 @@ def verify_and_rank_shares(
             )
             if len(verified) >= max_valid:
                 break
-        except Exception:
-            continue  # 失效 / 需提取码错误 / 被删，直接跳过
+        except Exception as exc:
+            # 不能把所有异常都当成「资源失效」静默吞掉：
+            # cookie 过期抛的也是异常，吞掉后 search 返回 []，
+            # 用户会以为「网上没这个片」，其实是自己没登录。
+            msg = str(exc).lower()
+            if any(k in msg for k in ("auth", "login", "token", "cookie", "401", "403")):
+                auth_errors += 1
+            else:
+                net_errors += 1
+            continue
+
+    if auth_errors:
+        print(
+            f"[WARN] {auth_errors} 条因认证失败被跳过，可能 cookie 已过期。"
+            f"先跑 `quark-media status` 确认 quark_logged_in。",
+            file=sys.stderr,
+        )
+    if net_errors and not verified:
+        print(
+            f"[WARN] {net_errors} 条全部请求失败，检查网络或网盘接口是否变更。",
+            file=sys.stderr,
+        )
 
     return verified
 
@@ -209,6 +233,33 @@ def verify_and_rank_shares(
 # ---------------------------------------------------------------------------
 # 3. 目录：递归解析或创建 /视频/电影/xxx (2025) 这种多层路径
 # ---------------------------------------------------------------------------
+def _list_all(client: QuarkClient, folder_id: str, page_size: int = 100,
+              max_pages: int = 50) -> List[Dict[str, Any]]:
+    """把目录下所有条目翻页取全。
+
+    只取第一页（100 条）会在父目录条目多时漏掉目标目录，
+    于是 resolve_or_create_folder 建一个同名新目录——夸克允许同名，
+    片子就存进了影子目录，Jellyfin 永远扫不到。
+    """
+    out: List[Dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        try:
+            res = client.list_files(folder_id=folder_id, page=page, size=page_size)
+        except Exception:
+            break
+        items = res.get("data", {}).get("list", []) or []
+        if not items:
+            break
+        out.extend(items)
+        meta = res.get("data", {}).get("metadata", {}) or {}
+        total = meta.get("_total") or meta.get("total")
+        if isinstance(total, int) and len(out) >= total:
+            break
+        if len(items) < page_size:
+            break
+    return out
+
+
 def resolve_or_create_folder(client: QuarkClient, folder_path: str) -> str:
     parts = [p.strip() for p in folder_path.strip("/").split("/") if p.strip()]
     if not parts:
@@ -216,9 +267,9 @@ def resolve_or_create_folder(client: QuarkClient, folder_path: str) -> str:
 
     current_fid = "0"
     for part in parts:
-        files = client.list_files(folder_id=current_fid, page=1, size=100)
+        files_list = _list_all(client, current_fid)
         found_fid = None
-        for f in files.get("data", {}).get("list", []):
+        for f in files_list:
             if f.get("file_type") == 0 and f.get("file_name") == part:
                 found_fid = f.get("fid")
                 break
@@ -231,8 +282,7 @@ def resolve_or_create_folder(client: QuarkClient, folder_path: str) -> str:
         created_fid = create_res.get("data", {}).get("fid") or create_res.get("fid")
         if not created_fid:
             # 并发或缓存导致的竞态，回查一次
-            files_after = client.list_files(folder_id=current_fid, page=1, size=100)
-            for f in files_after.get("data", {}).get("list", []):
+            for f in _list_all(client, current_fid):
                 if f.get("file_type") == 0 and f.get("file_name") == part:
                     created_fid = f.get("fid")
                     break
@@ -293,10 +343,10 @@ def refresh_media_pipeline(target_folder: str = "视频") -> Dict[str, Any]:
     # --- 4.2 rclone VFS（需要 --rc --rc-addr 127.0.0.1:5572）---
     try:
         rc = requests.post(
-            f"{RCLONE_RC_URL}/vfs/refresh", json={"recursive": "true"}, timeout=10
+            f"{RCLONE_RC_URL}/vfs/refresh", json={"recursive": True, "dir": ""}, timeout=10
         )
         report["rclone"] = (
-            "vfs_cache_purged" if rc.status_code == 200 else f"status_{rc.status_code}"
+            "dir_cache_refreshed" if rc.status_code == 200 else f"status_{rc.status_code}"
         )
     except Exception as e:
         report["rclone"] = f"error: {e}"
@@ -339,7 +389,9 @@ def save_share(
     if not file_list:
         return {"success": False, "error": "分享中无有效文件或链接已失效"}
 
-    fids = [f["fid"] for f in file_list]
+    fids = [f["fid"] for f in file_list if f.get("fid")]
+    if not fids:
+        return {"success": False, "error": "分享内无可转存 fid（可能全是占位条目）"}
     title = info.get("data", {}).get("share", {}).get("title") or share_id
 
     save_res = client.shares.save_shared_files(

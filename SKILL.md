@@ -32,7 +32,7 @@ license: MIT
 |---|---|---|
 | 夸克扫码登录 | 7.4 | 手机夸克 APP 扫终端打印的二维码 |
 | 设置 Alist 密码 | 4.2 | 给一个密码，或让 Alist 随机生成后抄下来 |
-| 生成 Jellyfin API Key | 6.3 | 在 Jellyfin 后台点「创建 API 密钥」 |
+| 生成 Jellyfin API Key | 6.4 | 在 Jellyfin 后台点「创建 API 密钥」 |
 | 确认网盘有空间 | 2 | 夸克免费号只有 10G，4K 原盘一部就 60G+ |
 
 ### 占位符约定
@@ -106,7 +106,7 @@ export LAN_IP=<本机局域网IP>          # 改这里：ip -4 addr 查
 | 工具 | 实测版本 | 用途 |
 |---|---|---|
 | ffmpeg | 6.1.1-3ubuntu5 | 转码、混流、切片合并 |
-| N_m3u8DL-RE | 0.6.0 | m3u8 在线流嗅探下载（AppleCMS 采集站兜底） |
+| N_m3u8DL-RE | 0.6.0-beta | m3u8 在线流嗅探下载（AppleCMS 采集站兜底） |
 | qBittorrent | **未安装** | 磁力/BT 离线。本方案没用到，需要再加 |
 
 > 实测环境**没有装 qBittorrent**——因为主链路完全靠网盘转存，不需要挂种子。如果你要补 BT 兜底，`apt install qbittorrent-nox` 或用 linuxserver/qbittorrent 容器即可。
@@ -171,6 +171,15 @@ Jellyfin 靠目录名和文件名认片。规范：
 
 ## 2. 前置条件
 
+> 📦 **先拿到仓库**。后文所有 `scripts/xxx.py` 都是**相对仓库根目录**的路径，没有这一步你会找不到文件。
+>
+> ```bash
+> git clone https://github.com/cuteyuchen/pan-media-pipeline.git
+> cd pan-media-pipeline
+> ```
+>
+> 下文出现的 `scripts/quark_media.py`、`scripts/prefetch_daemon.py`、`scripts/warmup_cache.py` 均指此目录下的文件。
+
 ```bash
 # 目标机（家宽机器）需要
 uname -a                        # Linux x86_64 / arm64 均可
@@ -183,6 +192,10 @@ sudo -v                         # 需要 root 做 mount
 ls /dev/fuse                    # rclone mount 必需
 ls /dev/dri                     # 可选，Jellyfin 硬解需要
 df -h /path/to/media            # 预留空间给 VFS 缓存（建议 50G+）
+
+# rclone 必须装好，第 5 节的 unit 直接引用 /usr/bin/rclone
+rclone version || curl https://rclone.org/install.sh | sudo bash
+# 要求 v1.60+（vfs-cache-mode full 与 --rc 参数自该版本起稳定）
 ```
 
 实测参考环境：`Ubuntu 24.04.4 LTS` / `Docker 29.6.2` / `Compose v5.3.1` / `Python 3.12.3` / `rclone v1.60.1`
@@ -213,21 +226,29 @@ ls -l /dev/fuse
 ```bash
 # ---- 按需修改这一段 ----
 export NAS_ROOT=/srv/backups/nas          # 媒体与缓存根目录（大容量盘）
-export APP_ROOT=/srv/apps                 # 应用配置目录
+export APP_ROOT=/srv/apps                 # 应用代码目录
+export APPDATA_ROOT=/srv/nas/appdata      # 应用配置/数据目录（compose 里挂的就是这个）
 export LAN_IP=<本机局域网IP>              # 如 192.168.1.50，用 `ip -4 addr` 查
 export TZ_NAME=Asia/Shanghai
 # ------------------------
 
 sudo mkdir -p \
   $NAS_ROOT/{movies,tvshows,variety,photos,downloads,quark,vfs_cache} \
-  $APP_ROOT/nas/appdata/{alist,jellyfin/config,jellyfin/cache}
+  $APPDATA_ROOT/{alist,jellyfin/config,jellyfin/cache}
 ```
+
+> ⚠️ `APPDATA_ROOT` 和 `APP_ROOT` 是**两个不同的地方**，不要混：
+> - `APP_ROOT`（`/srv/apps`）= 程序代码、venv、compose 文件
+> - `APPDATA_ROOT`（`/srv/nas/appdata`）= Alist/Jellyfin 的配置与数据库，`docker-compose.yml` 里硬编码挂的就是这个路径
+>
+> 建错了目录，Jellyfin 起来会是个全新实例（海报墙全空），因为它读不到原配置。
 
 > 说明：`movies/tvshows/variety` 是**本地下载**目录（可选，用于 m3u8/磁力兜底）；
 > `quark` 是**网盘挂载点**；`vfs_cache` 是 rclone 读缓存。
 
 ### ✅ 验收
 ```bash
+# 注意：变量不会跨代码块保留。若新开终端，先把第 3 节 export 那几行重新执行一遍
 ls -d $NAS_ROOT/{movies,tvshows,variety,quark,vfs_cache} && echo OK
 ```
 
@@ -284,21 +305,33 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:5244/api/public/settin
 | 驱动 | `夸克网盘 / Quark` | |
 | 挂载路径 | `/夸克网盘` | **后面 rclone 的 URL 要用这个路径，必须记住** |
 | 根文件夹 ID | `0` | 0 = 网盘根目录 |
-| 刷新令牌 | 见下方 4.4 | 核心凭据 |
+| **Cookie** | 见下方 4.4 | **核心凭据，必填**。格式 `__pus=...; __puus=...` |
 | 下载并发 | `3` | 太高容易被限速 |
 | 分片大小 | `10` | MB |
 
-### 4.4 获取夸克 Refresh Token
+> ⚠️ Alist v3.66 的夸克驱动认证字段就叫 **`Cookie`**（源码 `drivers/quark_uc/meta.go` 里 `Cookie string \`json:"cookie" required:"true"\``），**没有 refresh_token 这个字段**。填错会直接加不上存储，后面 4.5 验收报 `code:403` 时不要误以为是 token 过期。
 
-三种方式，任选：
+### 4.4 获取夸克 Cookie（三种方式，任选）
 
-**方式 A（推荐，有浏览器）：** 用 `quark-media` CLI 扫码登录，它会自动把 cookie 落到 `config/cookies.json`，Alist 侧可以直接复用。
+三种方式最终都要产出一串 **cookie 字符串**：`__pus=xxx; __puus=yyy`。这是 Alist 唯一认的东西。
 
-**方式 B：** 浏览器登录 `pan.quark.cn` → F12 → Application → Cookies → 复制 `__pus` / `__puus` 等，或用 Alist 文档里的「获取 Token」小工具页面粘贴 cookie 换 refresh_token。
+**方式 A（推荐，有浏览器）：** 用 `quark-media` CLI 扫码登录，它会自动把 cookie 落到 `config/cookies.json`。这是 **JSON 格式**，Alist 要的是 `k=v; k=v` 串，需要转换：
 
-**方式 C：** 手机夸克 APP 扫码登录后抓包（抓 `refresh_token` 字段）。
+```bash
+# 把 cookies.json 转成 Alist 能直接粘贴的 cookie 串
+python3 -c '
+import json
+d = json.load(open("config/cookies.json"))
+items = d if isinstance(d, list) else d.get("cookies", d)
+print("; ".join(f"{c[\"name\"]}={c[\"value\"]}" for c in items))
+'
+```
 
-> 🔒 这个 token 等于你网盘的钥匙。**永远不要**提交到 git、贴到聊天里、写进日志。
+**方式 B：** 浏览器登录 `pan.quark.cn` → F12 → Application → Cookies → 找到 `__pus` 和 `__puus`，拼成 `__pus=...; __puus=...` 直接填进 Alist 的 Cookie 字段。
+
+**方式 C：** 手机夸克 APP 扫码登录后抓包，取请求头里的 `Cookie` 整串。
+
+> 🔒 这串 cookie 等于你网盘的钥匙。**永远不要**提交到 git、贴到聊天里、写进日志。
 
 ### 4.5 必须打开的两个开关（否则 302 直链不生效）
 
@@ -317,10 +350,13 @@ Alist 后台 → **设置 → 预览/代理**：
 ### ✅ 验收（真实验证挂载能列目录）
 
 ```bash
+# 第一步：登录拿 token（把 你的密码 换成 4.2 里设的密码）
 TOKEN=$(curl -s -X POST http://127.0.0.1:5244/api/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"你的密码"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["token"])')
+  -d '{"username":"admin","password":"你的密码"}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["token"])')
 
+# 第二步：用 token 列目录（注意 TOKEN 变量必须真的被引用）
 curl -s -X POST http://127.0.0.1:5244/api/fs/list \
   -H "Authorization: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"path":"/夸克网盘","refresh":true}' | head -c 500
@@ -328,7 +364,7 @@ curl -s -X POST http://127.0.0.1:5244/api/fs/list \
 
 期望：返回 `{"code":200,...,"content":[...]}`，里面能看到你网盘真实文件。
 
-> ⚠️ 常见失败：`code:500 storage not found` → 存储没加成功；`401` → 密码错；`code:403` → 夸克 token 过期，重新走 4.4。
+> ⚠️ 常见失败：`code:500 storage not found` → 存储没加成功；`401` → 密码错**或 token 变量为空**（先 `echo ${#TOKEN}` 看长度）；`code:403` → Cookie 填错/过期，重走 4.4。
 
 ---
 
@@ -516,7 +552,10 @@ docker exec nas-jellyfin ls /media/quark/电影 | head -5
 ### 7.1 装依赖
 
 ```bash
-sudo mkdir -p /srv/apps/quark-media && cd /srv/apps/quark-media
+sudo mkdir -p /srv/apps/quark-media
+# 关键：sudo 建出来的目录属主是 root，直接建 venv 会 Permission denied
+sudo chown -R $(id -u):$(id -g) /srv/apps/quark-media
+cd /srv/apps/quark-media
 python3 -m venv venv
 ./venv/bin/pip install -U pip
 ./venv/bin/pip install quarkpan requests
@@ -539,7 +578,7 @@ ALIST_PASS=<你在4.2节设置的Alist密码>
 ALIST_QUARK_MOUNT=/夸克网盘
 RCLONE_RC_URL=http://127.0.0.1:5572
 JELLYFIN_URL=http://127.0.0.1:8096
-JELLYFIN_API_KEY=<你在6.3节生成的API Key>
+JELLYFIN_API_KEY=<你在6.4节生成的API Key>
 PANSOU_URL=
 EOF
 sudo chmod 600 /srv/apps/quark-media/.env
@@ -617,40 +656,24 @@ rclone 的 `--vfs-cache-mode full` 会把**读过的数据块留在本地磁盘*
 
 ### 7.5.2 实测参数（照抄即可）
 
-这是家里服务器上**真实在跑**的 systemd 配置：
+> 📌 **unit 文件只在第 5.2 节创建一次**，本节只解释参数含义。若你已经按 5.2 建好，**不要在这里再 tee 一遍**——两份内容有差异会互相覆盖，导致你分不清哪份在跑。下面给出的是 5.2 那份的等价展开，仅供对照。
 
-```bash
-sudo tee /etc/systemd/system/rclone-quark.service > /dev/null <<'EOF'
-[Unit]
-Description=rclone mount Quark via Alist WebDAV
-After=network-online.target nas-alist.service
-Wants=network-online.target
+5.2 的 unit 关键行（完整版见 5.2）：
 
-[Service]
-Type=notify
-User=root
-ExecStart=/usr/bin/rclone mount alist: /srv/backups/nas/quark \
-  --config /root/.config/rclone/rclone.conf \
-  --allow-other \
-  --vfs-cache-mode full \
-  --cache-dir /srv/backups/nas/vfs_cache \
-  --vfs-read-ahead 2G \
-  --vfs-cache-max-size 50G \
-  --vfs-cache-max-age 48h \
-  --vfs-cache-poll-interval 1m \
-  --buffer-size 64M \
-  --vfs-read-chunk-size 32M \
-  --vfs-read-chunk-size-limit 2G \
-  --rc --rc-no-auth --rc-addr 127.0.0.1:5572
-ExecStop=/bin/fusermount -uz /srv/backups/nas/quark
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo systemctl daemon-reload && sudo systemctl enable --now rclone-quark
 ```
+--vfs-cache-mode full \
+--cache-dir /srv/backups/nas/vfs_cache \
+--vfs-read-ahead 2G \
+--vfs-cache-max-size 50G \
+--vfs-cache-max-age 48h \
+--vfs-cache-poll-interval 1m \
+--buffer-size 64M \
+--vfs-read-chunk-size 32M \
+--vfs-read-chunk-size-limit 2G \
+--rc --rc-no-auth --rc-addr 127.0.0.1:5572
+```
+
+> ⚠️ 注意 `After=` 不要写 `nas-alist.service`：Alist 是用 docker compose 起的**容器**，没有同名 systemd unit。systemd 对不存在的 `After=` 目标不报错、只是静默忽略，看起来「配了」其实没配。用 `After=network-online.target docker.service` 才对（容器由 docker.service 拉起）。
 
 **10 个参数逐个解释，重点看最后一列：**
 
@@ -812,9 +835,9 @@ Wants=network-online.target rclone-quark.service
 Type=simple
 User=root
 Environment=JELLYFIN_URL=http://127.0.0.1:8096
-Environment=JELLYFIN_API_KEY=<在 Jellyfin 后台创建的 API Key>
+Environment=JELLYFIN_API_KEY=<在 6.4 节创建的 API Key>
 Environment=QUARK_MOUNT=/srv/backups/nas/quark
-Environment=VFS_CACHE=/srv/backups/nas/vfs_cache
+Environment=VFS_CACHE=/srv/backups/nas/vfs_cache/vfs/alist
 ExecStart=/usr/bin/python3 /srv/apps/nas/scripts/prefetch_daemon.py \
   --window 8 \
   --ttl 48 \
@@ -848,7 +871,7 @@ sudo systemctl enable --now jellyfin-prefetch.service
 | `JELLYFIN_URL` | `http://127.0.0.1:8096` | Jellyfin 地址，同机就是回环 |
 | `JELLYFIN_API_KEY` | 空（必填） | 缺了直接 `sys.exit` 报错。在 Jellyfin 后台「控制台 → API 密钥」创建 |
 | `QUARK_MOUNT` | `/srv/backups/nas/quark` | 宿主机上的 rclone 挂载点。Jellyfin 里的 `/media/quark` 会按这个前缀映射回宿主机路径 |
-| `VFS_CACHE` | `/srv/backups/nas/vfs_cache` | rclone 的 `--cache-dir`，TTL 清理和缓存占用统计都扫这里 |
+| `VFS_CACHE` | `/srv/backups/nas/vfs_cache/vfs/alist` | **必须指到 `vfs/<remote名>` 这一层**，不是 `--cache-dir` 本身。TTL 清理靠它反推兄弟目录 `vfsMeta/<remote名>`，指错会删数据块却留下 meta（rclone 以为块还在，回源读空）。脚本启动时会校验，不合法直接拒绝运行 |
 
 > ⚠️ `QUARK_MOUNT` 必须和 Jellyfin 容器里的媒体路径对得上。本仓库 compose 里是 `- /srv/backups/nas/quark:/media/quark:ro`，所以脚本约定把 `/media/quark` 前缀剥掉再拼 `QUARK_MOUNT`。**改了 compose 的挂载路径，这里要同步改。**
 
@@ -1019,7 +1042,11 @@ PY
 # 任何一条打出 1048576 或 1048576.00 GB，就是踩了 FUSE 坑。
 
 # 5. 端到端：在 Jellyfin 里播一集，10 秒内应看到 state 变成 prefetching
-watch -n 2 'cat /tmp/prefetch_status.json | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[\"state\"], len(d.get(\"completed_cache\") or []), d.get(\"disk_free_gb\"))"'
+# 不要用 watch（阻塞式，自动化会卡死），轮询 10 次后退出
+timeout 20 bash -c 'for i in $(seq 10); do
+  python3 -c "import json;d=json.load(open(\"/tmp/prefetch_status.json\"));print(d.get(\"state\"), len(d.get(\"completed_cache\") or []), d.get(\"disk_free_gb\"))"
+  sleep 2
+done'
 ```
 
 **这一节算过，要同时满足三条：** 服务 `active`、状态文件 30 秒内刷新过、`disk_free_gb` 是个像 449 而不是 1048576 的数字。第三条不过，说明磁盘检测踩了 FUSE 坑，安全阀是假的，必须回头修脚本。
@@ -1033,7 +1060,7 @@ watch -n 2 'cat /tmp/prefetch_status.json | python3 -c "import json,sys; d=json.
 ### 方案 A：自建 PanSou（推荐，稳定）
 
 ```bash
-docker run -d --name pansou -p 8888:80 \
+docker run -d --name pansou -p 8888:8888 \
   --restart unless-stopped \
   ghcr.io/fish2018/pansou:latest
 ```
@@ -1070,13 +1097,13 @@ quark-media save "https://pan.quark.cn/s/xxxxxxxx" "" "视频/电影/沙丘2 (20
 | 磁力 / BT | qBittorrent（**未装**） | 老片、原盘、PT 站 | 慢，看种子热度 | 高，但需做种 |
 | 直链 HTTP | `curl` / `aria2` | 已知直链 | 快 | 取决于源 |
 
-### 8.5.2 m3u8 抓取（N_m3u8DL-RE 0.6.0）
+### 8.5.2 m3u8 抓取（N_m3u8DL-RE 0.6.0-beta）
 
 先装（生产环境已有）：
 
 ```bash
 # 官方 release 拿 linux-x64 单文件
-wget -qO /tmp/re.tar.gz https://github.com/nilaoda/N_m3u8DL-RE/releases/latest/download/N_m3u8DL-RE_v0.6.0_linux-x64_20241201.tar.gz
+wget -qO /tmp/re.tar.gz https://github.com/nilaoda/N_m3u8DL-RE/releases/latest/download/N_m3u8DL-RE_v0.6.0-beta_linux-x64_20260629.tar.gz
 tar -xzf /tmp/re.tar.gz -C /tmp && sudo mv /tmp/N_m3u8DL-RE /usr/local/bin/ && chmod +x /usr/local/bin/N_m3u8DL-RE
 N_m3u8DL-RE --version
 ```

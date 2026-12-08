@@ -195,6 +195,25 @@ def warm_one(path: Path, chunk_bytes: int, min_free: float, status: dict) -> dic
 
     dt = time.time() - t0
     avg = read / dt / (1024**2) if dt > 0 else 0
+
+    # 一个字节都没读到，却报 completed 是最坑的假成功：
+    # 用户以为预热好了，实际缓存里啥都没有，第一次播放照样回源卡顿。
+    if read == 0 and size > 0:
+        entry.update(
+            bytes_read=0,
+            percent=0.0,
+            state="empty_read",
+            avg_speed_mb_s=0.0,
+            duration_s=round(dt, 1),
+        )
+        status["status"] = "error"
+        print(
+            f"[error] {path.name} 读到 0 字节（文件 {human(size)}）。"
+            f"检查 --chunk-mb 是否为正、挂载是否正常。",
+            flush=True,
+        )
+        return entry
+
     entry.update(
         bytes_read=read,
         percent=100.0,
@@ -206,12 +225,28 @@ def warm_one(path: Path, chunk_bytes: int, min_free: float, status: dict) -> dic
     return entry
 
 
+def positive_int(v: str) -> int:
+    """argparse 类型：只接受 > 0 的整数。
+
+    --chunk-mb 0 会让 fh.read(0) 立刻返回空、循环直接 break，
+    结果「0 字节读完却报 completed」——最坑的假成功。
+    """
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"需要整数，收到 {v!r}")
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"必须 > 0，收到 {n}（0 等于一个字节都不读）")
+    return n
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="预热 rclone VFS 缓存")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("file", nargs="?", help="单个视频文件路径")
     src.add_argument("--dir", help="目录（递归找视频文件）")
-    ap.add_argument("--chunk-mb", type=int, default=DEFAULT_CHUNK_MB, help="分块大小 MB")
+    ap.add_argument("--chunk-mb", type=positive_int, default=DEFAULT_CHUNK_MB,
+                    help="分块大小 MB（必须 > 0，否则等于一个字节都不读）")
     ap.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB,
                     help="磁盘剩余低于此值则中止")
     ap.add_argument("--status-file", default=DEFAULT_STATUS_FILE, help="状态 JSON 输出路径")
@@ -251,7 +286,19 @@ def main() -> int:
         except OSError:
             pass
 
-    status["status"] = "completed"
+    # 汇总状态不能无条件写 completed：中途被磁盘安全阀中止、
+    # 或某个文件读到 0 字节，都必须如实反映，否则外部监控会漏报。
+    states = [f.get("state") for f in status["files"]]
+    if not states:
+        status["status"] = "completed"
+    elif all(s == "completed" for s in states):
+        status["status"] = "completed"
+    elif any(s and s.startswith("error") for s in states):
+        status["status"] = "error"
+    elif any(s and s.startswith("aborted") for s in states):
+        status["status"] = "aborted"
+    else:
+        status["status"] = "partial"
     status["end_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         with open(args.status_file, "w", encoding="utf-8") as fh:
