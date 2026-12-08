@@ -844,7 +844,7 @@ ExecStart=/usr/bin/python3 /srv/apps/nas/scripts/prefetch_daemon.py \
   --max-cache-gb 45 \
   --min-free-gb 20 \
   --status-file /tmp/prefetch_status.json
-Restart=always
+Restart=on-failure
 RestartSec=10
 KillSignal=SIGTERM
 TimeoutStopSec=30

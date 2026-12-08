@@ -315,6 +315,33 @@ def resolve_or_create_folder(client: "QuarkClient", folder_path: str) -> str:
 # ---------------------------------------------------------------------------
 # 4. 三级联动刷新：Alist 缓存 → rclone VFS → Jellyfin 扫描
 # ---------------------------------------------------------------------------
+def _alist_list_error(resp) -> str | None:
+    """校验 Alist fs/list 响应；成功返回 None，失败返回可读原因。"""
+    if resp.status_code != 200:
+        return f"refresh_failed: HTTP {resp.status_code} {resp.text[:120]}"
+    try:
+        body = resp.json()
+    except ValueError:
+        return f"refresh_failed: 响应不是 JSON: {resp.text[:120]}"
+    if not isinstance(body, dict) or body.get("code") != 200:
+        detail = body.get("message") if isinstance(body, dict) else body
+        return f"refresh_failed: {detail or resp.text[:120]}"
+    return None
+
+
+def _rclone_error(resp) -> str | None:
+    """校验 rclone RC 响应；成功返回 None，失败返回可读原因。"""
+    if resp.status_code != 200:
+        return f"refresh_failed: HTTP {resp.status_code} {resp.text[:120]}"
+    try:
+        body = resp.json()
+    except ValueError:
+        return f"refresh_failed: 响应不是 JSON: {resp.text[:120]}"
+    if isinstance(body, dict) and body.get("error"):
+        return f"refresh_failed: {body['error']}"
+    return None
+
+
 def refresh_media_pipeline(target_folder: str = "视频") -> Dict[str, Any]:
     """转存完成后必须调这个，否则新文件在 Jellyfin 里看不见。
 
@@ -332,26 +359,33 @@ def refresh_media_pipeline(target_folder: str = "视频") -> Dict[str, Any]:
             json={"username": ALIST_USER, "password": ALIST_PASS},
             timeout=5,
         )
-        if login.status_code == 200 and login.json().get("code") == 200:
-            token = login.json()["data"]["token"]
+        login_body = login.json()
+        if (login.status_code == 200 and isinstance(login_body, dict)
+                and login_body.get("code") == 200):
+            token = login_body["data"]["token"]
             headers = {"Authorization": token, "Content-Type": "application/json"}
             # 从挂载根开始逐层 refresh: true
             cur = ALIST_QUARK_MOUNT
-            requests.post(
+            list_resp = requests.post(
                 f"{ALIST_URL}/api/fs/list",
                 headers=headers,
                 json={"path": cur, "refresh": True},
                 timeout=10,
             )
-            for part in [p for p in target_folder.strip("/").split("/") if p]:
-                cur += f"/{part}"
-                requests.post(
-                    f"{ALIST_URL}/api/fs/list",
-                    headers=headers,
-                    json={"path": cur, "refresh": True},
-                    timeout=10,
-                )
-            report["alist"] = "cache_refreshed"
+            list_error = _alist_list_error(list_resp)
+            if list_error is None:
+                for part in [p for p in target_folder.strip("/").split("/") if p]:
+                    cur += f"/{part}"
+                    list_resp = requests.post(
+                        f"{ALIST_URL}/api/fs/list",
+                        headers=headers,
+                        json={"path": cur, "refresh": True},
+                        timeout=10,
+                    )
+                    list_error = _alist_list_error(list_resp)
+                    if list_error is not None:
+                        break
+            report["alist"] = list_error or "cache_refreshed"
         else:
             report["alist"] = f"auth_failed: {login.text[:120]}"
     except Exception as e:
@@ -362,9 +396,7 @@ def refresh_media_pipeline(target_folder: str = "视频") -> Dict[str, Any]:
         rc = requests.post(
             f"{RCLONE_RC_URL}/vfs/refresh", json={"recursive": True, "dir": ""}, timeout=10
         )
-        report["rclone"] = (
-            "dir_cache_refreshed" if rc.status_code == 200 else f"status_{rc.status_code}"
-        )
+        report["rclone"] = _rclone_error(rc) or "dir_cache_refreshed"
     except Exception as e:
         report["rclone"] = f"error: {e}"
 
@@ -376,12 +408,147 @@ def refresh_media_pipeline(target_folder: str = "视频") -> Dict[str, Any]:
             timeout=5,
         )
         report["jellyfin"] = (
-            "library_scan_triggered" if jf.status_code in (200, 204) else f"status_{jf.status_code}"
+            "library_scan_triggered"
+            if jf.status_code in (200, 204)
+            else f"refresh_failed: HTTP {jf.status_code} {jf.text[:120]}"
         )
     except Exception as e:
         report["jellyfin"] = f"error: {e}"
 
     return report
+
+
+def _pipeline_ok(report: Dict[str, Any]) -> bool:
+    return all(
+        report.get(stage) in {
+            "cache_refreshed",
+            "dir_cache_refreshed",
+            "library_scan_triggered",
+        }
+        for stage in ("alist", "rclone", "jellyfin")
+    )
+
+
+def _pipeline_failures(report: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        stage: str(report.get(stage))
+        for stage in ("alist", "rclone", "jellyfin")
+        if report.get(stage) not in {
+            "cache_refreshed",
+            "dir_cache_refreshed",
+            "library_scan_triggered",
+        }
+    }
+
+
+_SAVE_ERROR_KEYS = {
+    "error", "err", "error_code", "error_msg", "error_message",
+    "fail", "failed", "failure", "reason",
+}
+_SAVE_MESSAGE_KEYS = {"message", "msg", "detail", "description"}
+_SAVE_FAILED_STATUSES = {
+    "failed", "fail", "error", "cancelled", "canceled", "aborted",
+    "timeout", "timed_out", "rejected",
+}
+_SAVE_SUCCESS_TEXTS = {
+    "ok", "success", "succeed", "succeeded", "done", "completed", "complete",
+    "成功", "操作成功",
+}
+_SAVE_FAILURE_TEXT_MARKERS = (
+    "error", "fail", "invalid", "expired", "denied", "forbidden", "not found",
+    "cancel", "abort", "reject", "timeout", "timed out", "quota", "no space",
+    "失败", "错误", "失效", "过期", "无效", "不存在", "无权限", "权限不足",
+    "取消", "超时", "拒绝", "空间不足",
+)
+
+
+def _save_text_failure(value: Any) -> str | None:
+    text = str(value).strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower in _SAVE_SUCCESS_TEXTS:
+        return None
+    if any(marker in lower for marker in _SAVE_FAILURE_TEXT_MARKERS):
+        return text
+    return None
+
+
+def _save_failure_reason(result: Any) -> str | None:
+    """判断夸克转存结果；成功返回 None，失败返回可读原因。
+
+    已按 quarkpan 1.0.5（本机实测安装确认）的真实返回结构写：
+    save_shared_files 成功时返回夸克 API 原始响应
+    {"status": 200, "code": 0, "message": ..., "data": {"task_id": ...},
+     "task_result": {"status": 200, "code": 0,
+                    "data": {"status": 2, ...}}}，
+    其中 status 是 HTTP 状态码（200=成功），code 是业务码（0=成功），
+    task_result.data.status 是任务枚举（0=待处理，1=运行中，2=完成，3=失败）。
+    失败时该 SDK 直接抛 APIError，不返回失败字典——所以这里只按保守条件
+    判失败：明确的错误信号才算失败，未知结构一律不判失败，避免误报。
+    """
+
+    def envelope_failure(obj: dict) -> str | None:
+        """校验一层夸克 API 信封；成功返回 None，失败返回可读原因。"""
+        for key in ("success", "ok", "succeeded"):
+            if obj.get(key) is False:
+                return f"转存失败：{key}={obj[key]!r}"
+        if "code" in obj:
+            try:
+                code = int(obj["code"])
+            except (TypeError, ValueError):
+                return f"转存失败：code={obj['code']!r}"
+            if code != 0:
+                return f"转存失败：code={obj['code']!r}"
+        status = obj.get("status")
+        if isinstance(status, str):
+            if status.strip().lower() in _SAVE_FAILED_STATUSES:
+                return f"转存失败：status={status!r}"
+        elif isinstance(status, int) and not isinstance(status, bool):
+            if status not in (0, 200):
+                return f"转存失败：status={status!r}"
+        return None
+
+    def message_failure(obj: dict) -> str | None:
+        for key in _SAVE_MESSAGE_KEYS:
+            value = obj.get(key)
+            if not value:
+                continue
+            text_failure = _save_text_failure(value)
+            if text_failure:
+                return f"转存失败：{key}={text_failure}"
+        return None
+
+    if not result:
+        return "转存失败：save_shared_files 返回空结果"
+    if not isinstance(result, dict):
+        return None
+
+    for key in _SAVE_ERROR_KEYS:
+        if result.get(key):
+            return f"转存失败：{key}={result[key]}"
+
+    reason = envelope_failure(result)
+    if reason:
+        return reason
+
+    task = result.get("task_result") or result.get("task")
+    if isinstance(task, dict):
+        reason = envelope_failure(task)
+        if reason:
+            return reason
+        task_data = task.get("data")
+        if isinstance(task_data, dict) and "status" in task_data:
+            # 任务枚举：0=待处理，1=运行中，2=完成，3=失败。
+            # SDK 在任务失败/超时时直接抛 APIError，所以正常返回里
+            # 这里应为 2；只有明确为 3 才判失败。
+            if task_data["status"] == 3:
+                return "转存失败：转存任务状态=失败"
+
+    reason = message_failure(result)
+    if reason:
+        return reason
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -411,15 +578,6 @@ def save_share(
         return {"success": False, "error": "分享内无可转存 fid（可能全是占位条目）"}
     title = info.get("data", {}).get("share", {}).get("title") or share_id
 
-    save_res = client.shares.save_shared_files(
-        share_id=share_id,
-        token=token,
-        file_ids=fids,
-        target_folder_id=target_fid,
-        save_all=True,
-        wait_for_completion=True,  # 内部轮询 task，确保真正落盘
-    )
-
     out = {
         "success": True,
         "share_id": share_id,
@@ -427,12 +585,42 @@ def save_share(
         "target_folder": folder_name,
         "target_fid": target_fid,
         "file_count": len(file_list),
-        "save_result": save_res,
+        "save_result": None,
         "pipeline_sync": None,
     }
 
+    # quarkpan 失败时直接抛 APIError（如分享失效、任务失败、超时），
+    # 不返回失败字典；这里接住转成结构化失败，否则调用方只看到 traceback，
+    # JSON 输出里永远没有 success 字段。
+    try:
+        save_res = client.shares.save_shared_files(
+            share_id=share_id,
+            token=token,
+            file_ids=fids,
+            target_folder_id=target_fid,
+            save_all=True,
+            wait_for_completion=True,  # 内部轮询 task，确保真正落盘
+        )
+    except Exception as e:
+        out["success"] = False
+        out["error"] = f"转存失败：{e}"
+        return out
+    out["save_result"] = save_res
+
+    save_error = _save_failure_reason(save_res)
+    if save_error:
+        out["success"] = False
+        out["error"] = save_error
+        return out
+
     if auto_refresh:
         out["pipeline_sync"] = refresh_media_pipeline(folder_name)
+        failures = _pipeline_failures(out["pipeline_sync"])
+        if failures:
+            out["success"] = False
+            out["error"] = "pipeline_sync 失败: " + "; ".join(
+                f"{stage}={reason}" for stage, reason in failures.items()
+            )
 
     return out
 
@@ -527,18 +715,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "save":
+        result = save_share(args.share, args.pwd, args.folder, not args.no_refresh)
         print(
             json.dumps(
-                save_share(args.share, args.pwd, args.folder, not args.no_refresh),
+                result,
                 ensure_ascii=False,
                 indent=2,
             )
         )
-        return 0
+        return 0 if result.get("success") else 1
 
     if args.cmd == "refresh":
-        print(json.dumps(refresh_media_pipeline(args.folder), ensure_ascii=False, indent=2))
-        return 0
+        report = refresh_media_pipeline(args.folder)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if _pipeline_ok(report) else 1
 
     if args.cmd == "status":
         print(json.dumps(get_status(), ensure_ascii=False, indent=2))

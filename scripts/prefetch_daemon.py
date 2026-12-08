@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import queue
 import re
@@ -385,6 +386,13 @@ def cleanup_ttl(cache_dir: Path, max_age_hours: float,
     与生产一致：rclone 的 vfs 数据和 vfsMeta 必须成对删除，否则 meta 残留
     会让 rclone 以为块还在本地，回源时读不到数据。删完顺手清空目录。
     """
+    if (isinstance(max_age_hours, bool)
+            or not isinstance(max_age_hours, (int, float))
+            or not math.isfinite(max_age_hours)
+            or max_age_hours <= 0):
+        raise ValueError(
+            f"max_age_hours 必须是有限且 > 0 的数字，收到 {max_age_hours!r}"
+        )
     if not cache_dir.exists():
         return 0, 0.0
     # 硬门禁：路径不像 rclone VFS 目录就直接退出，绝不静默删
@@ -614,15 +622,50 @@ def handle_sigterm(signum, frame):
     log("收到退出信号，正在停止...")
 
 
+def positive_int(v: str) -> int:
+    """argparse 类型：只接受 > 0 的整数。"""
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"需要整数，收到 {v!r}")
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"必须 > 0，收到 {n}")
+    return n
+
+
+def non_negative_int(v: str) -> int:
+    """argparse 类型：只接受 >= 0 的整数。"""
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"需要整数，收到 {v!r}")
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"必须 >= 0，收到 {n}")
+    return n
+
+
+def positive_finite_float(v: str) -> float:
+    """argparse 类型：只接受有限且 > 0 的浮点数。"""
+    try:
+        n = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"需要数字，收到 {v!r}")
+    if not math.isfinite(n) or n <= 0:
+        raise argparse.ArgumentTypeError(f"必须是有限且 > 0 的数字，收到 {v!r}")
+    return n
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Jellyfin 按需滑动窗口预取守护")
-    ap.add_argument("--window", type=int, default=DEFAULT_WINDOW_AHEAD, help="往后预取集数")
-    ap.add_argument("--ttl", type=float, default=DEFAULT_TTL_HOURS, help="缓存留存小时数")
-    ap.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB)
-    ap.add_argument("--max-cache-gb", type=float, default=DEFAULT_MAX_CACHE_GB)
-    ap.add_argument("--chunk-mb", type=int, default=DEFAULT_CHUNK_MB)
-    ap.add_argument("--poll-sec", type=int, default=DEFAULT_POLL_SEC)
-    ap.add_argument("--ttl-check-sec", type=int, default=DEFAULT_TTL_CHECK_SEC)
+    ap.add_argument("--window", type=non_negative_int, default=DEFAULT_WINDOW_AHEAD,
+                    help="往后预取集数")
+    ap.add_argument("--ttl", type=positive_finite_float, default=DEFAULT_TTL_HOURS,
+                    help="缓存留存小时数")
+    ap.add_argument("--min-free-gb", type=positive_finite_float, default=DEFAULT_MIN_FREE_GB)
+    ap.add_argument("--max-cache-gb", type=positive_finite_float, default=DEFAULT_MAX_CACHE_GB)
+    ap.add_argument("--chunk-mb", type=positive_int, default=DEFAULT_CHUNK_MB)
+    ap.add_argument("--poll-sec", type=positive_int, default=DEFAULT_POLL_SEC)
+    ap.add_argument("--ttl-check-sec", type=positive_int, default=DEFAULT_TTL_CHECK_SEC)
     ap.add_argument("--status-file", default="/tmp/prefetch_status.json")
     ap.add_argument("--once", action="store_true", help="只跑一轮 TTL 清理然后退出")
     args = ap.parse_args()
@@ -707,7 +750,6 @@ def main() -> int:
                     if targets:
                         pf.enqueue(targets, f"用户在播 S{season}E{ep}")
                     last_key = key
-                break
 
             pf.save_status()
 
