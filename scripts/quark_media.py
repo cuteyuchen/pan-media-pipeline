@@ -19,6 +19,9 @@ quark-media —— 网盘影视「搜索 → 转存 → 入库 → 播放」一�
 
 环境变量见 .env.example。
 """
+from __future__ import annotations
+
+import argparse
 import sys
 import os
 import json
@@ -47,7 +50,21 @@ if "QUARK_CONFIG_DIR" not in os.environ:
             user_config if user_config.exists() else DEFAULT_CONFIG_DIR
         )
 
-from quark_client import QuarkClient  # noqa: E402  pip install quarkpan
+def _quark_client_cls():
+    """延迟导入 QuarkClient。
+
+    quarkpan 是可选依赖（pip install quarkpan）。放在模块顶层会让
+    `--help` / `status` 在没装的机器上直接 ImportError 崩掉——连用法都看不到。
+    只有真正要调夸克的子命令才需要它。
+    """
+    try:
+        from quark_client import QuarkClient  # noqa: F401
+    except ImportError as exc:
+        sys.exit(
+            f"[error] 缺少依赖 quarkpan：{exc}\n"
+            f"        安装：pip install quarkpan（或 pip install -r requirements.txt）"
+        )
+    return QuarkClient
 
 # ---------------------------------------------------------------------------
 # 下游服务地址（全部走本机回环，不暴露公网）
@@ -161,7 +178,7 @@ def verify_and_rank_shares(
     这一步是整个流程的关键：搜索结果里大量是失效链接、空目录、几十 MB 的
     引流假视频。必须真实调 get_share_token + get_share_info 才能过滤。
     """
-    client = QuarkClient(auto_login=False)
+    client = _quark_client_cls()(auto_login=False)
     verified: List[Dict[str, Any]] = []
     auth_errors = 0
     net_errors = 0
@@ -233,7 +250,7 @@ def verify_and_rank_shares(
 # ---------------------------------------------------------------------------
 # 3. 目录：递归解析或创建 /视频/电影/xxx (2025) 这种多层路径
 # ---------------------------------------------------------------------------
-def _list_all(client: QuarkClient, folder_id: str, page_size: int = 100,
+def _list_all(client: "QuarkClient", folder_id: str, page_size: int = 100,
               max_pages: int = 50) -> List[Dict[str, Any]]:
     """把目录下所有条目翻页取全。
 
@@ -260,7 +277,7 @@ def _list_all(client: QuarkClient, folder_id: str, page_size: int = 100,
     return out
 
 
-def resolve_or_create_folder(client: QuarkClient, folder_path: str) -> str:
+def resolve_or_create_folder(client: "QuarkClient", folder_path: str) -> str:
     parts = [p.strip() for p in folder_path.strip("/").split("/") if p.strip()]
     if not parts:
         return "0"
@@ -379,7 +396,7 @@ def save_share(
     m = re.search(r"/s/([a-zA-Z0-9]+)", share_input)
     share_id = m.group(1) if m else share_input.strip()
 
-    client = QuarkClient(auto_login=False)
+    client = _quark_client_cls()(auto_login=False)
 
     target_fid = resolve_or_create_folder(client, folder_name)
 
@@ -425,7 +442,7 @@ def save_share(
 # ---------------------------------------------------------------------------
 def get_status() -> Dict[str, Any]:
     ip_info = get_public_ip_info()
-    client = QuarkClient(auto_login=False)
+    client = _quark_client_cls()(auto_login=False)
     logged_in = client.is_logged_in()
 
     def probe(url: str, method: str = "get") -> bool:
@@ -447,43 +464,89 @@ def get_status() -> Dict[str, Any]:
     }
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(
-            "Usage: quark_media.py status | search <kw> | "
-            "save <share_id|url> [pwd] [folder] [--no-refresh] | refresh [folder]"
-        )
-        sys.exit(1)
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 结构。
 
-    cmd = sys.argv[1].lower()
+    保持完全向后兼容（文档、cron、脚本里都是这样调的）：
+        quark_media.py status
+        quark_media.py search "沙丘"
+        quark_media.py save <share_url|share_id> [提取码] [目标目录] [--no-refresh]
+        quark_media.py refresh [目标目录]
 
-    if cmd == "search":
-        if len(sys.argv) < 3:
-            sys.exit("Error: 需要搜索关键词")
-        raw = search_media(sys.argv[2])
+    坑：老代码用 `no_refresh = "--no-refresh" in sys.argv` 判断，若提取码
+    字面量恰好是 `--no-refresh` 就会误判成关掉刷新。改成 argparse 的
+    store_true 后，位置参数只能按位置填，不会被当成开关。
+    """
+    ap = argparse.ArgumentParser(
+        prog="quark_media.py",
+        description="网盘影视「搜索 → 转存 → 入库 → 播放」一体化 CLI",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例：\n"
+            "  quark_media.py status\n"
+            "  quark_media.py search \"沙丘\"\n"
+            "  quark_media.py save https://pan.quark.cn/s/abcd 1234 \"视频/电影\"\n"
+            "  quark_media.py save abcd 1234 --no-refresh\n"
+            "  quark_media.py refresh \"视频/电影\"\n"
+        ),
+    )
+    sub = ap.add_subparsers(dest="cmd", metavar="<command>")
+
+    sub.add_parser("status", help="健康检查：出口 IP / 夸克登录 / Alist / rclone / Jellyfin")
+
+    p_search = sub.add_parser("search", help="搜索夸克分享并校验有效性")
+    p_search.add_argument("keyword", help="搜索关键词")
+
+    p_save = sub.add_parser("save", help="转存分享到网盘并联动刷新")
+    p_save.add_argument("share", help="分享链接或 share_id")
+    # nargs="?" 而不是默认值，是为了区分「没给」和「给了空串」
+    p_save.add_argument("pwd", nargs="?", default="", help="提取码（无则省略）")
+    p_save.add_argument("folder", nargs="?", default="视频", help="目标目录，默认 视频")
+    p_save.add_argument("--no-refresh", action="store_true",
+                        help="转存后不触发 Alist/rclone/Jellyfin 刷新")
+
+    p_refresh = sub.add_parser("refresh", help="手动触发三级联动刷新")
+    p_refresh.add_argument("folder", nargs="?", default="视频", help="目标目录，默认 视频")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    # 注意：不加 required=True 的子命令。老版本无参数时打印 usage 并 exit 1，
+    # 保持同样的行为，避免 cron 里 `|| true` 之类依赖 exit code 的地方变味。
+    args = ap.parse_args(argv)
+
+    if not args.cmd:
+        ap.print_help(sys.stderr)
+        return 1
+
+    if args.cmd == "search":
+        raw = search_media(args.keyword)
         print(json.dumps(verify_and_rank_shares(raw), ensure_ascii=False, indent=2))
+        return 0
 
-    elif cmd == "save":
-        if len(sys.argv) < 3:
-            sys.exit("Error: 需要分享链接或 share_id")
-        args = [a for a in sys.argv[3:] if a != "--no-refresh"]
-        no_refresh = "--no-refresh" in sys.argv
-        pwd = args[0] if len(args) >= 1 else ""
-        folder = args[1] if len(args) >= 2 else "视频"
+    if args.cmd == "save":
         print(
             json.dumps(
-                save_share(sys.argv[2], pwd, folder, not no_refresh),
+                save_share(args.share, args.pwd, args.folder, not args.no_refresh),
                 ensure_ascii=False,
                 indent=2,
             )
         )
+        return 0
 
-    elif cmd == "refresh":
-        folder = sys.argv[2] if len(sys.argv) > 2 else "视频"
-        print(json.dumps(refresh_media_pipeline(folder), ensure_ascii=False, indent=2))
+    if args.cmd == "refresh":
+        print(json.dumps(refresh_media_pipeline(args.folder), ensure_ascii=False, indent=2))
+        return 0
 
-    elif cmd == "status":
+    if args.cmd == "status":
         print(json.dumps(get_status(), ensure_ascii=False, indent=2))
+        return 0
 
-    else:
-        sys.exit(f"Unknown command: {cmd}")
+    ap.print_help(sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

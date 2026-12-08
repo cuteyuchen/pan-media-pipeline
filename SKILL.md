@@ -736,7 +736,7 @@ python3 scripts/warmup_cache.py <file> --chunk-mb 16 --min-free-gb 20
 1. 按 **16MB 分块**顺序 `read()` 整个文件
 2. 每 5 秒打印一次进度：百分比 / 已读 MB / 当前速度 / 平均速度
 3. **磁盘安全阀**：剩余空间 < 20GB 立即中止
-4. 状态实时写入 `/tmp/warmup_status.json`
+4. 状态实时写入 `/tmp/warmup_status.json`（每 5 秒的进度回调里落盘一次，不是等文件读完才写）
 5. 读完后 VFS 缓存里就有完整数据，正式播放零等待
 
 实测速度取决于夸克 CDN 给你的带宽，通常 15~40 MB/s。一部 20G 的 4K 片预热约 10~20 分钟。
@@ -869,7 +869,7 @@ sudo systemctl enable --now jellyfin-prefetch.service
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `JELLYFIN_URL` | `http://127.0.0.1:8096` | Jellyfin 地址，同机就是回环 |
-| `JELLYFIN_API_KEY` | 空（必填） | 缺了直接 `sys.exit` 报错。在 Jellyfin 后台「控制台 → API 密钥」创建 |
+| `JELLYFIN_API_KEY` | 空 | **daemon 模式必填**，缺了 `sys.exit` 报错。`--once` 模式（只做 TTL 清理）不碰 Jellyfin，可以不填。在 Jellyfin 后台「控制台 → API 密钥」创建 |
 | `QUARK_MOUNT` | `/srv/backups/nas/quark` | 宿主机上的 rclone 挂载点。Jellyfin 里的 `/media/quark` 会按这个前缀映射回宿主机路径 |
 | `VFS_CACHE` | `/srv/backups/nas/vfs_cache/vfs/alist` | **必须指到 `vfs/<remote名>` 这一层**，不是 `--cache-dir` 本身。TTL 清理靠它反推兄弟目录 `vfsMeta/<remote名>`，指错会删数据块却留下 meta（rclone 以为块还在，回源读空）。脚本启动时会校验，不合法直接拒绝运行 |
 
@@ -900,21 +900,43 @@ sudo systemctl enable --now jellyfin-prefetch.service
 cat /tmp/prefetch_status.json | python3 -m json.tool
 ```
 
-生产机上实测长这样：
+生产机上实测长这样（daemon 模式）：
 
 ```json
 {
   "state": "idle",
   "current_playing": null,
   "window_targets": [
-    {"name": "银魂S03E300 ...", "episode": 300},
+    {"name": "银魂S03E300 ...", "path": "/srv/backups/nas/quark/...", "episode": 300},
     {"name": "...", "episode": 301}
   ],
+  "current_download": null,
   "completed_cache": [300, 301, 302, 303, 304, 305, 306, 307, 308],
-  "disk_free_gb": 449.26,
-  "vfs_cache_stats": {"bytes_used": 301985792, "gb_used": 0.28, "files": 1}
+  "last_ttl_check": "2026-12-08 21:02:57",
+  "disk_free_gb": 449.54,
+  "vfs_cache_gb": 0.56,
+  "updated_at": "2026-12-08 21:02:57"
 }
 ```
+
+> ⚠️ 注意是标量 `vfs_cache_gb`，**不是** `vfs_cache_stats: {gb_used, ...}` 这种对象。生产机上的老脚本 `ondemand_prefetch.py` 输出的是后者，本仓库脚本输出前者——两个都认，但你按本仓库部署时按 `vfs_cache_gb` 判。
+
+`--once` 模式（只做 TTL 清理）写的是另一套精简字段：
+
+```json
+{
+  "mode": "once", "state": "idle",
+  "last_ttl_check": "2026-12-08 21:02:57",
+  "updated_at": "2026-12-08 21:02:57",
+  "ttl_hours": 48.0,
+  "ttl_evicted_files": 0,
+  "ttl_freed_gb": 0.0,
+  "vfs_cache_gb": 0.56,
+  "disk_free_gb": 449.54
+}
+```
+
+> 📌 上面的数字是本机实测，**你的机器会不一样**。验收只看量级对不对（`disk_free_gb` 应该是几百 GB 这个数量级，不是 1048576）。
 
 字段含义：
 
@@ -925,9 +947,10 @@ cat /tmp/prefetch_status.json | python3 -m json.tool
 | `window_targets` | 本次算出来的窗口（9 条，含当前集） | **注意：`state: idle` 时它仍然挂着**，保留上一次的窗口，不是 bug |
 | `completed_cache` | 本轮已预热完成的集号 | 用来确认「往后 8 集」真的搬完了 |
 | `disk_free_gb` | 缓存盘剩余 | 低于 20 就该清了 |
-| `vfs_cache_stats` | 缓存占用：字节 / GB / 文件数 | `gb_used` 超过 45 就会触发门禁暂停 |
+| `vfs_cache_gb` | 缓存占用（GB，标量） | 超过 `--max-cache-gb`（默认 45）就会触发门禁暂停 |
+| `ttl_evicted_files` / `ttl_freed_gb` | 仅 `--once` 模式：本轮删了几个文件、释放多少 GB | cron 跑完看这两个数确认清理生效 |
 
-> 字段名两种写法都出现过：生产机是 `vfs_cache_stats`（含 `bytes_used` / `gb_used` / `files`），本仓库脚本写的是标量 `vfs_cache_gb`。含义一样，读的时候两个都认。
+> 字段名两种写法都出现过：生产机的老脚本 `ondemand_prefetch.py` 是 `vfs_cache_stats`（含 `bytes_used` / `gb_used` / `files`），本仓库脚本写的是标量 `vfs_cache_gb`。含义一样，读的时候两个都认。
 
 ### 7.6.6 坑：FUSE 上的 `statvfs` 会撒谎
 
@@ -939,7 +962,7 @@ cat /tmp/prefetch_status.json | python3 -m json.tool
 
 后果：磁盘安全阀彻底失效——脚本永远认为有 1PB 可用，`--min-free-gb` 形同虚设，缓存盘写满之后 rclone 挂载整个卡死，播放器全部报 `Transport endpoint is not connected`。
 
-**正确做法**：先判断路径是不是落在 FUSE 挂载点里。读 `/proc/mounts`，找 `fstype` 以 `fuse` 开头的挂载点，路径命中就**退回检查真实缓存盘目录**（`VFS_CACHE` 的父目录，或 `/`），而不是查挂载点本身。
+**正确做法**：先判断路径是不是落在 FUSE 挂载点里。读 `/proc/mounts`，找 `fstype` 以 `fuse` 开头的挂载点，路径命中就**退回检查真实缓存盘**——不是硬编码某个路径，而是用目标路径的 `st_dev` 去 `/proc/mounts` 里反查同设备的真实挂载点（找不到就逐级向上，最后兜底 `/`）。
 
 ```python
 def _is_fuse_path(p) -> bool:
@@ -990,6 +1013,26 @@ os.environ.setdefault("QUARK_CONFIG_DIR", "/srv/apps/quark-media/config")
 systemd unit 里也可以直接写 `Environment=QUARK_CONFIG_DIR=/srv/apps/quark-media/config`。
 
 > 判断方法：`quark_logged_in: false` 但 `config/cookies.json` 明明存在且没过期 → 十有八九是这个坑。
+>
+> 另一种可能：目录找对了还是 `false`，那就是 cookie 真的过期了，重新扫码登录。
+
+### 7.6.8 只用 cron 做 TTL 清理（不跑常驻守护）
+
+如果你不需要按需预取，只想定期清缓存，可以单独用 `--once` 跑一次巡检。它**只做本地 TTL 清理，不连 Jellyfin**，所以不需要 `JELLYFIN_API_KEY`：
+
+```bash
+# 手动跑一次
+VFS_CACHE=/srv/backups/nas/vfs_cache/vfs/alist \
+  python3 /srv/apps/quark-media/scripts/prefetch_daemon.py --once \
+  --status-file /tmp/prefetch_once.json
+
+# cron：每天凌晨 4 点清一次
+0 4 * * * VFS_CACHE=/srv/backups/nas/vfs_cache/vfs/alist /usr/bin/python3 /srv/apps/quark-media/scripts/prefetch_daemon.py --once --status-file /tmp/prefetch_once.json
+```
+
+跑完看状态文件里的 `ttl_evicted_files` / `ttl_freed_gb` 确认生效。退出码 0 且输出为空表示正常（“让 0 纯静默”）。
+
+> ⚠️ `VFS_CACHE` 必须指到 `vfs/<remote名>` 那层。指错了脚本会直接 `sys.exit` 拒绝运行——这是防你手滑把整盘媒体删掉。
 
 ### ✅ 验收
 ```bash

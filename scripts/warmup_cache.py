@@ -73,12 +73,77 @@ def _is_fuse_path(p: Path) -> bool:
     return False
 
 
+def _mount_table() -> list[tuple[str, str, int | None]]:
+    """解析 /proc/mounts 成 [(挂载点, fstype, st_dev)]。
+
+    顺带 stat 一次挂载点拿 st_dev：同一块盘可能有 bind mount / 多层挂载，
+    只有 st_dev 能说明「这个目录到底落在哪个设备上」。
+    """
+    rows: list[tuple[str, str, int | None]] = []
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt = parts[1].replace("\\040", " ")
+                fstype = parts[2]
+                try:
+                    dev = os.stat(mnt).st_dev
+                except OSError:
+                    dev = None
+                rows.append((mnt, fstype, dev))
+    except OSError:
+        pass
+    return rows
+
+
+def _real_disk_for(p: Path) -> Path | None:
+    """沿目标路径向上找第一个**非 FUSE** 的真实挂载点。
+
+    为什么不能硬编码：文档允许用户改 NAS_ROOT（见 SKILL.md 第 3 节），
+    盘从 /srv/backups 挪到 /data 之后，写死 /srv/backups 的安全阀要么查不到、
+    要么查到一块不相干的盘，误判「磁盘充足」然后把真实磁盘写满。
+    """
+    rows = _mount_table()
+    if not rows:
+        return None
+    sp = str(p).rstrip("/") or "/"
+
+    def covers(mnt: str) -> bool:
+        m = mnt.rstrip("/") or "/"
+        return sp == m or sp.startswith(m + "/")
+
+    # 按挂载点深度从深到浅，最长前缀 = 真正承载这个路径的挂载点
+    covering = sorted((r for r in rows if covers(r[0])),
+                      key=lambda r: len(r[0]), reverse=True)
+    if not covering:
+        return None
+
+    # 情况一：目标本身不在 FUSE 上 —— 用它的 st_dev 反查同设备的挂载点。
+    # 这比按目录名猜可靠：盘换位置、bind mount 都能对上。
+    try:
+        pdev = os.stat(p).st_dev
+    except OSError:
+        pdev = None
+    if pdev is not None:
+        for mnt, fstype, dev in covering:
+            if dev == pdev and not fstype.startswith("fuse"):
+                return Path(mnt)
+
+    # 情况二：目标在 FUSE 里（st_dev 是 fuse 的），向上退到第一个非 FUSE 挂载点
+    for mnt, fstype, _dev in covering:
+        if not fstype.startswith("fuse"):
+            return Path(mnt)
+    return None
+
+
 def free_gb(path: Path) -> float:
     """返回 path 所在**真实磁盘**的剩余 GB。
 
     坑：如果 path 在 FUSE 挂载点（如 rclone mount）里，statvfs 会返回
     网盘配额而非本地磁盘（实测 1048576 GB = 恰好 1 PB），磁盘安全阀彻底失效。
-    所以先识别 FUSE，命中就退回检查缓存目录所在盘。
+    所以先识别 FUSE，命中就沿目标路径向上找第一个非 FUSE 真实挂载点。
     """
     p = Path(path).resolve()
     while not p.exists() and p != p.parent:
@@ -93,45 +158,86 @@ def free_gb(path: Path) -> float:
         except OSError:
             pass
 
-    # FUSE 上或取不到：退回缓存盘 / 系统根分区
-    candidates = [
-        os.getenv("WARMUP_DISK_CHECK"),  # 可能为 None，下面过滤
-        "/srv/backups",
-        "/",
-    ]
+    # FUSE 上或取不到：$WARMUP_DISK_CHECK → 目标路径的真实挂载点 → /
+    candidates: list[str] = []
+    env_check = os.getenv("WARMUP_DISK_CHECK")
+    if env_check:
+        candidates.append(env_check)
+    real = _real_disk_for(p)
+    if real is not None:
+        candidates.append(str(real))
+    candidates.append("/")
+
     for fallback in candidates:
-        if not fallback:
-            continue
         fp = Path(fallback)
-        if fp.exists() and not _is_fuse_path(fp):
-            try:
-                return shutil.disk_usage(fp).free / (1024**3)
-            except OSError:
+        try:
+            if not fp.exists() or _is_fuse_path(fp):
                 continue
+            return shutil.disk_usage(fp).free / (1024**3)
+        except OSError:
+            continue
     return 0.0
 
 
 
-def collect_targets(args) -> list[Path]:
-    if args.file:
-        p = Path(args.file)
-        if not p.is_file():
-            sys.exit(f"[error] 文件不存在: {p}")
-        return [p]
+def dump_status(status: dict, status_file: str) -> None:
+    """原子写状态 JSON：tmp + replace，监控不会读到半个文件。"""
+    try:
+        tmp = status_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(status, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, status_file)
+    except OSError:
+        pass
 
-    d = Path(args.dir)
-    if not d.is_dir():
-        sys.exit(f"[error] 目录不存在: {d}")
-    files = sorted(
-        f for f in d.rglob("*") if f.is_file() and f.suffix.lower() in VIDEO_EXT
-    )
+
+def collect_targets(args) -> list[Path]:
+    # FUSE 掉线时 is_file()/is_dir()/rglob 抛 OSError（Transport endpoint is
+    # not connected），不是返回 False。不接住的话用户只看到一大段 traceback。
+    try:
+        if args.file:
+            p = Path(args.file)
+            if not p.is_file():
+                sys.exit(f"[error] 文件不存在: {p}")
+            return [p]
+
+        d = Path(args.dir)
+        if not d.is_dir():
+            sys.exit(f"[error] 目录不存在: {d}")
+        files = sorted(
+            f for f in d.rglob("*") if f.is_file() and f.suffix.lower() in VIDEO_EXT
+        )
+    except OSError as exc:
+        sys.exit(
+            f"[error] 访问路径失败: {exc}\n"
+            f"        如果报 'Transport endpoint is not connected'，说明 FUSE 挂载掉线了，"
+            f"先修挂载：sudo fusermount -uz <挂载点> && sudo systemctl restart rclone-quark"
+        )
     if not files:
         sys.exit(f"[error] 目录下没有视频文件: {d}")
     return files
 
 
-def warm_one(path: Path, chunk_bytes: int, min_free: float, status: dict) -> dict:
-    size = path.stat().st_size
+def warm_one(path: Path, chunk_bytes: int, min_free: float, status: dict,
+             status_file: str | None = None) -> dict:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        # 挂载在遍历完到真读之间掉了：也要落一条 error 记录，不能凭空跳过
+        entry = {
+            "name": path.name,
+            "path": str(path),
+            "size_bytes": 0,
+            "size_human": "0.00 B",
+            "bytes_read": 0,
+            "percent": 0.0,
+            "speed_mb_s": 0.0,
+            "state": f"error: stat 失败: {exc}",
+        }
+        status["files"].append(entry)
+        status["status"] = "error"
+        print(f"[error] 读取 {path.name} 的文件信息失败: {exc}", flush=True)
+        return entry
     entry = {
         "name": path.name,
         "path": str(path),
@@ -185,6 +291,11 @@ def warm_one(path: Path, chunk_bytes: int, min_free: float, status: dict) -> dic
                         f"now {speed:.2f} MB/s  avg {avg:.2f} MB/s",
                         flush=True,
                     )
+                    # 文档 7.5.4 说「状态实时写入」——所以进度回调里就要落盘，
+                    # 不能等整个文件读完。大文件要跑十几分钟，中途崩了/被 kill
+                    # 时外部监控只能看到上一次的文件级快照。
+                    if status_file:
+                        dump_status(status, status_file)
                     last_t, last_bytes = now, read
 
     except OSError as exc:
@@ -254,17 +365,22 @@ def main() -> int:
     args = ap.parse_args()
 
     targets = collect_targets(args)
-    total = sum(f.stat().st_size for f in targets)
+    try:
+        total = sum(f.stat().st_size for f in targets)
+    except OSError as exc:
+        sys.exit(f"[error] 统计文件大小失败（挂载可能掉线）: {exc}")
 
     print(f"目标 {len(targets)} 个文件，共 {human(total)}")
     for f in targets:
-        print(f"  - {f}  ({human(f.stat().st_size)})")
+        try:
+            print(f"  - {f}  ({human(f.stat().st_size)})")
+        except OSError as exc:
+            print(f"  - {f}  (读取大小失败: {exc})")
 
     if args.dry_run:
         print("\n[dry-run] 未实际读取。")
         return 0
 
-    cache_root = Path(args.file or args.dir).anchor or "/"
     if free_gb(Path(args.file or args.dir)) < args.min_free_gb:
         sys.exit(f"[error] 磁盘剩余不足 {args.min_free_gb}GB，拒绝开始。")
 
@@ -279,12 +395,8 @@ def main() -> int:
     chunk_bytes = args.chunk_mb * 1024 * 1024
     for idx, path in enumerate(targets, 1):
         print(f"\n=== [{idx}/{len(targets)}] {path.name} ===", flush=True)
-        warm_one(path, chunk_bytes, args.min_free_gb, status)
-        try:
-            with open(args.status_file, "w", encoding="utf-8") as fh:
-                json.dump(status, fh, ensure_ascii=False, indent=2)
-        except OSError:
-            pass
+        warm_one(path, chunk_bytes, args.min_free_gb, status, args.status_file)
+        dump_status(status, args.status_file)
 
     # 汇总状态不能无条件写 completed：中途被磁盘安全阀中止、
     # 或某个文件读到 0 字节，都必须如实反映，否则外部监控会漏报。
@@ -300,11 +412,7 @@ def main() -> int:
     else:
         status["status"] = "partial"
     status["end_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with open(args.status_file, "w", encoding="utf-8") as fh:
-            json.dump(status, fh, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    dump_status(status, args.status_file)
 
     ok = sum(1 for f in status["files"] if f["state"] == "completed")
     print(f"\n=== 完成：{ok}/{len(targets)} 个文件已预热 ===")

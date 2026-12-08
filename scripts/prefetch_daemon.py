@@ -32,6 +32,7 @@ systemd 部署见 SKILL.md 第 7.6 节。
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import queue
@@ -438,7 +439,9 @@ class Prefetcher:
         self.cache = cache
         self.q: queue.Queue = queue.Queue()
         self.queued: set = set()
-        self.lock = threading.Lock()
+        # RLock 而不是 Lock：enqueue() 持锁时会调 save_status()，
+        # 后者也要持锁做快照，普通 Lock 会直接死锁。
+        self.lock = threading.RLock()
         self.status = {
             "state": "idle",
             "current_playing": None,
@@ -457,21 +460,27 @@ class Prefetcher:
 
     def save_status(self):
         try:
-            self.status["disk_free_gb"] = round(
-                disk_free_gb(self.mount, str(self.cache)), 2
-            )
-            stats = vfs_cache_stats()
-            self.status["vfs_cache_gb"] = (
-                stats["gb_used"] if stats else round(dir_size_gb(self.cache), 2)
-            )
-            self.status["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            # 必须持锁深拷贝：worker 线程在 append completed_cache，
+            # 主线程直接 json.dumps(self.status) 会撞上
+            # "list changed size during iteration"（RuntimeError，不是 OSError，
+            # 原来那个 except OSError 根本接不住），状态文件从此停止更新。
+            with self.lock:
+                self.status["disk_free_gb"] = round(
+                    disk_free_gb(self.mount, str(self.cache)), 2
+                )
+                stats = vfs_cache_stats()
+                self.status["vfs_cache_gb"] = (
+                    stats["gb_used"] if stats else round(dir_size_gb(self.cache), 2)
+                )
+                self.status["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                snapshot = copy.deepcopy(self.status)
             tmp = Path(self.args.status_file + ".tmp")
             tmp.write_text(
-                json.dumps(self.status, ensure_ascii=False, indent=2), encoding="utf-8"
+                json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             tmp.replace(self.args.status_file)
-        except OSError:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            log(f"[WARN] 写状态文件失败: {exc}")
 
     def enqueue(self, targets: list[dict], reason: str = ""):
         with self.lock:
@@ -496,11 +505,17 @@ class Prefetcher:
                 item = self.q.get(timeout=2.0)
             except queue.Empty:
                 continue
+            tid = item.get("id") or item.get("path")
             try:
                 self._prefetch(item)
             except Exception as exc:
                 log(f"[ERROR] 预热失败 {item.get('name')}: {exc}")
             finally:
+                # 必须释放：某集因限流失败后若一直留在 queued 里，
+                # 用户再看这一集永远不会重新入队，那一集就永远没有缓存；
+                # 长时间运行 queued 还会无界增长。
+                with self.lock:
+                    self.queued.discard(tid)
                 self.q.task_done()
 
     def _prefetch(self, item: dict):
@@ -520,13 +535,23 @@ class Prefetcher:
             log(f"[PAUSE] 缓存已占 {used:.1f}G > {self.args.max_cache_gb}G，跳过")
             return
 
-        if not path.exists():
-            log(f"[SKIP] 文件不存在: {path}")
+        # FUSE 掉线时 exists()/stat() 不是返回 False，而是抛
+        # OSError: Transport endpoint is not connected。不接住的话整个
+        # worker 线程会带着 traceback 死掉，后续所有集都再也不预热。
+        try:
+            if not path.exists():
+                log(f"[SKIP] 文件不存在: {path}")
+                return
+            size = path.stat().st_size
+        except OSError as exc:
+            log(f"[ERROR] 访问 {path} 失败（挂载可能掉线）: {exc}")
             return
 
-        size = path.stat().st_size
-        self.status["state"] = "prefetching"
-        self.status["current_download"] = {"name": name, "size_gb": round(size / 1024**3, 2)}
+        # 所有 status 写入都必须持锁：save_status() 在锁内 deepcopy，
+        # 若这里裸 append，deepcopy 会撞上「list changed size during iteration」。
+        with self.lock:
+            self.status["state"] = "prefetching"
+            self.status["current_download"] = {"name": name, "size_gb": round(size / 1024**3, 2)}
         self.save_status()
 
         chunk = self.args.chunk_mb * 1024 * 1024
@@ -547,11 +572,40 @@ class Prefetcher:
         speed = read / dt / (1024**2) if dt > 0 else 0
         log(f"[DONE] {name}  {read / 1024**2:.0f} MB / {dt:.1f}s ({speed:.1f} MB/s)")
 
-        if name not in self.status["completed_cache"]:
-            self.status["completed_cache"].append(name)
-        self.status["state"] = "idle"
-        self.status["current_download"] = None
+        with self.lock:
+            if name not in self.status["completed_cache"]:
+                self.status["completed_cache"].append(name)
+            self.status["state"] = "idle"
+            self.status["current_download"] = None
         self.save_status()
+
+
+def write_once_status(args, evicted: int, freed_gb: float, stats: dict | None) -> None:
+    """把 --once 这一轮 TTL 清理的结果写进 --status-file。
+
+    cron 跑完没人看 stdout，只能靠这个文件确认「上次清理是什么时候、
+    删了多少、现在缓存多大」。写入同样走 tmp + replace，避免读到半个 JSON。
+    """
+    payload = {
+        "mode": "once",
+        "state": "idle",
+        "last_ttl_check": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "ttl_hours": args.ttl,
+        "ttl_evicted_files": evicted,
+        "ttl_freed_gb": round(freed_gb, 2),
+        "vfs_cache_gb": stats["gb_used"] if stats else None,
+        "disk_free_gb": round(
+            disk_free_gb(Path(os.getenv("QUARK_MOUNT", "/srv/backups/nas/quark")),
+                         os.getenv("VFS_CACHE", DEFAULT_VFS_CACHE)), 2),
+    }
+    try:
+        tmp = Path(args.status_file + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(args.status_file)
+    except OSError as exc:
+        log(f"[WARN] 写状态文件失败: {exc}")
 
 
 def handle_sigterm(signum, frame):
@@ -578,20 +632,25 @@ def main() -> int:
     mount = Path(os.getenv("QUARK_MOUNT", "/srv/backups/nas/quark"))
     cache = Path(os.getenv("VFS_CACHE", DEFAULT_VFS_CACHE))
 
-    if not jf_key:
-        sys.exit("[error] 请设置 JELLYFIN_API_KEY 环境变量")
-    if not mount.exists():
-        sys.exit(f"[error] 挂载点不存在: {mount}")
-
-    jf = Jellyfin(jf_url, jf_key)
-
+    # --once 只做本地 TTL 清理，全程不碰 Jellyfin，也不读挂载点。
+    # 所以不能强制要求 JELLYFIN_API_KEY / QUARK_MOUNT 存在——否则想用
+    # cron 单独跑 TTL 清理就得伪造 key，挂载掉线时也清不了本地缓存。
     if args.once:
         n, gb = cleanup_ttl(cache, args.ttl)
         stats = vfs_cache_stats()
         log(f"TTL 清理完成：{n} 个文件，释放 {gb:.2f} GB")
         log(f"当前 VFS 缓存：{stats['gb_used'] if stats else 'N/A'} GB "
             f"| 磁盘剩余 {disk_free_gb(mount, str(cache)):.1f} GB")
+        # 必须落盘：cron 跑完只能从文件确认结果，否则日志一滚就无从追溯。
+        write_once_status(args, n, gb, stats)
         return 0
+
+    if not jf_key:
+        sys.exit("[error] 请设置 JELLYFIN_API_KEY 环境变量")
+    if not mount.exists():
+        sys.exit(f"[error] 挂载点不存在: {mount}")
+
+    jf = Jellyfin(jf_url, jf_key)
 
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
@@ -612,24 +671,34 @@ def main() -> int:
 
     while running:
         try:
+            active = None
             for s in jf.sessions():
                 np = s.get("NowPlayingItem")
                 if not np or np.get("Type") != "Episode":
                     continue
-
+                active = s
+                break
+            if active is None:
+                with pf.lock:
+                    pf.status["current_playing"] = None
+                last_key = None
+            else:
+                s = active
+                np = s["NowPlayingItem"]
                 sid = np.get("SeriesId")
                 season = np.get("ParentIndexNumber", 1)
                 ep = np.get("IndexNumber", 1)
                 key = f"{sid}_S{season}E{ep}"
 
-                pf.status["current_playing"] = {
-                    "user": s.get("UserName"),
-                    "series": np.get("SeriesName"),
-                    "season": season,
-                    "episode": ep,
-                    "title": np.get("Name"),
-                    "device": s.get("DeviceName"),
-                }
+                with pf.lock:
+                    pf.status["current_playing"] = {
+                        "user": s.get("UserName"),
+                        "series": np.get("SeriesName"),
+                        "season": season,
+                        "episode": ep,
+                        "title": np.get("Name"),
+                        "device": s.get("DeviceName"),
+                    }
 
                 if key != last_key:
                     log(f"[SESSION] {s.get('UserName')} 正在看 "
@@ -639,9 +708,6 @@ def main() -> int:
                         pf.enqueue(targets, f"用户在播 S{season}E{ep}")
                     last_key = key
                 break
-            else:
-                pf.status["current_playing"] = None
-                last_key = None
 
             pf.save_status()
 
@@ -651,7 +717,8 @@ def main() -> int:
         if time.time() - last_ttl >= args.ttl_check_sec:
             cleanup_ttl(cache, args.ttl)
             last_ttl = time.time()
-            pf.status["last_ttl_check"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            with pf.lock:
+                pf.status["last_ttl_check"] = time.strftime("%Y-%m-%d %H:%M:%S")
             pf.save_status()
 
         time.sleep(args.poll_sec)
