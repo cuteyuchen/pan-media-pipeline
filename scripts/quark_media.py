@@ -29,7 +29,13 @@ from typing import Dict, List, Optional, Any
 import requests
 
 # ---------------------------------------------------------------------------
-# 配置目录：优先 QUARK_CONFIG_DIR，其次脚本同级 config/，最后 ~/.quark_config
+# 配置目录：优先 QUARK_CONFIG_DIR，其次脚本同级 config/
+#
+# ⚠️ 坑：quarkpan 的 get_config_dir() 在未设置 QUARK_CONFIG_DIR 时会退回
+#    Path.cwd()/config（当前工作目录），不是脚本目录。
+#    所以从别的目录调用（cron、systemd、ssh 远程）会读不到 cookies，
+#    status 里 quark_logged_in 就永远是 false。
+#    这里显式兜底，保证无论在哪个 cwd 运行都能找到。
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parent / "config"
 if "QUARK_CONFIG_DIR" not in os.environ:

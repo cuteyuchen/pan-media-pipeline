@@ -14,6 +14,61 @@ license: MIT
 
 ---
 
+## 执行约定（AI 必读，先读完再动手）
+
+### 你的角色
+
+你是一个有 SSH 权限、能跑 shell 的 Agent。用户可能只说一句「帮我部署这套影音库」。你要：
+
+1. **先把第 2 节前置条件全部验一遍**，不满足就停下来告诉用户缺什么，不要硬着头皮往下装
+2. **按 3 → 4 → 5 → 6 → 7 的顺序部署**，这个顺序有依赖关系，不能跳
+3. **每节跑完的 `✅ 验收` 必须真跑**，输出贴进你的汇报里。验收不过就停下排查，不要「大概应该可以了」继续往下
+4. **遇到需要人工介入的步骤**（扫码登录、设密码、拿 API Key），明确告诉用户「现在需要你做 X」，然后等
+5. **不要自己编造版本号、路径、端口**。本文档里没写的一律先 `docker --version` / `ls` / `curl` 查了再说
+
+### 需要用户亲自做的事（你无法代劳）
+
+| 步骤 | 在哪节 | 用户要做什么 |
+|---|---|---|
+| 夸克扫码登录 | 7.4 | 手机夸克 APP 扫终端打印的二维码 |
+| 设置 Alist 密码 | 4.2 | 给一个密码，或让 Alist 随机生成后抄下来 |
+| 生成 Jellyfin API Key | 6.3 | 在 Jellyfin 后台点「创建 API 密钥」 |
+| 确认网盘有空间 | 2 | 夸克免费号只有 10G，4K 原盘一部就 60G+ |
+
+### 占位符约定
+
+本文档里所有 `<尖括号>` 包起来的内容都要你或用户替换成真实值，**不要原样写进配置文件**。
+
+```bash
+export NAS_ROOT=/srv/backups/nas     # 改这里：媒体盘挂载点
+export APP_ROOT=/srv/apps            # 改这里：应用目录
+export LAN_IP=<本机局域网IP>          # 改这里：ip -4 addr 查
+```
+
+### 绝对不能做的事
+
+- ❌ 在云服务器 / 机房 IP 上部署（见铁律 1，必被风控）
+- ❌ 把 `.env`、`config/cookies.json`、Jellyfin API Key 提交到 git 或贴进聊天
+- ❌ 远程播放走家里 Jellyfin 中转（见铁律 2，会触发 PCDN 风控断网）
+- ❌ 跳过三级刷新（见铁律 3，少一级就是看不见片）
+- ❌ 验收失败还报告「部署成功」
+
+### 交付时怎么汇报
+
+给用户一份这样的清单，每项都是真实命令输出：
+
+```
+✅ 前置条件     Ubuntu 24.04.4 / Docker 29.6.2 / Python 3.12.3 / /dev/fuse 存在
+✅ Alist        v3.66.0 运行中，http://<IP>:5244 可访问，存储「夸克网盘」status=work
+✅ rclone       v1.60.1 挂载 /srv/backups/nas/quark，VFS full 50G，rc:5572 在线
+✅ Jellyfin     v12.4 运行中，http://<IP>:8096，3 个媒体库已扫描
+✅ quark-media  status 全绿，quark_logged_in=true，org=<运营商>
+✅ 端到端       转存测试片 → 三级刷新全绿 → Jellyfin 海报出现
+```
+
+---
+
+
 ## 0. 这套系统到底在干什么
 
 用户说一句「帮我把《沙丘2》4K 原盘下下来」，系统在 30 秒内完成：
@@ -132,6 +187,19 @@ df -h /path/to/media            # 预留空间给 VFS 缓存（建议 50G+）
 
 实测参考环境：`Ubuntu 24.04.4 LTS` / `Docker 29.6.2` / `Compose v5.3.1` / `Python 3.12.3` / `rclone v1.60.1`
 
+#### 架构差异（ARM 用户必看）
+
+本文档在 **x86_64** 上完整验证过。如果你在 ARM（如树莓派、Oracle Ampere、部分 NAS）上部署：
+
+| 项 | x86_64 | ARM64 | 处理 |
+|---|---|---|---|
+| Alist / rclone / Jellyfin 镜像 | ✅ 官方多架构 | ✅ 官方多架构 | 直接拉，Docker 自动选对架构 |
+| Jellyfin 硬解 | `/dev/dri` + VAAPI | ⚠️ 多数 ARM 板无 VPU 直通 | 关掉硬解，软解 4K 会卡；或只播 1080p |
+| quarkpan | ✅ | ✅ 纯 Python，无二进制 | 无差异 |
+| rclone mount | ✅ | ✅ | 无差异，`/dev/fuse` 必需 |
+
+查架构：`uname -m`（`x86_64` / `aarch64`）。**ARM 上不要指望 4K 硬解**，这是硬件限制不是配置问题。
+
 ### ✅ 验收
 ```bash
 docker run --rm hello-world | head -3
@@ -146,14 +214,13 @@ ls -l /dev/fuse
 # ---- 按需修改这一段 ----
 export NAS_ROOT=/srv/backups/nas          # 媒体与缓存根目录（大容量盘）
 export APP_ROOT=/srv/apps                 # 应用配置目录
-export LAN_IP=192.168.1.13                # 本机局域网 IP
+export LAN_IP=<本机局域网IP>              # 如 192.168.1.50，用 `ip -4 addr` 查
 export TZ_NAME=Asia/Shanghai
 # ------------------------
 
 sudo mkdir -p \
   $NAS_ROOT/{movies,tvshows,variety,photos,downloads,quark,vfs_cache} \
-  $APP_ROOT/nas \
-  /srv/nas/appdata/{alist,jellyfin/config,jellyfin/cache}
+  $APP_ROOT/nas/appdata/{alist,jellyfin/config,jellyfin/cache}
 ```
 
 > 说明：`movies/tvshows/variety` 是**本地下载**目录（可选，用于 m3u8/磁力兜底）；
@@ -277,14 +344,14 @@ type = webdav
 url = http://127.0.0.1:5244/dav/夸克网盘/视频
 vendor = other
 user = admin
-pass = 你的Alist密码的混淆值
+pass = <rclone obscure 输出>
 EOF
 sudo chmod 600 /root/.config/rclone/rclone.conf
 ```
 
 > `pass` 必须是 **rclone obscure** 后的值，不能填明文：
 > ```bash
-> rclone obscure '你的Alist密码'
+> rclone obscure '<你的Alist密码>'
 > # 把输出粘到 pass = 后面
 > ```
 
@@ -376,7 +443,7 @@ curl -s -X POST http://127.0.0.1:5572/core/version | head -5
       - "8096:8096"
     environment:
       - TZ=Asia/Shanghai
-      - JELLYFIN_PublishedServerUrl=http://192.168.1.13:8096   # 改成本机 LAN IP
+      - JELLYFIN_PublishedServerUrl=http://${LAN_IP}:8096   # 变量见第 3 节
     volumes:
       - /srv/nas/appdata/jellyfin/config:/config
       - /srv/nas/appdata/jellyfin/cache:/cache
@@ -468,11 +535,11 @@ python3 -m venv venv
 sudo tee /srv/apps/quark-media/.env > /dev/null <<'EOF'
 ALIST_URL=http://127.0.0.1:5244
 ALIST_USER=admin
-ALIST_PASS=你的Alist密码
+ALIST_PASS=<你在4.2节设置的Alist密码>
 ALIST_QUARK_MOUNT=/夸克网盘
 RCLONE_RC_URL=http://127.0.0.1:5572
 JELLYFIN_URL=http://127.0.0.1:8096
-JELLYFIN_API_KEY=你的JellyfinAPIKey
+JELLYFIN_API_KEY=<你在6.3节生成的API Key>
 PANSOU_URL=
 EOF
 sudo chmod 600 /srv/apps/quark-media/.env
@@ -513,9 +580,9 @@ quark-media status
 期望输出（真实字段）：
 ```json
 {
-  "exit_ip": "124.90.x.x",
-  "city": "Hangzhou",
-  "org": "China Unicom",
+  "exit_ip": "<你的公网IP>",
+  "city": "<城市>",
+  "org": "<运营商，如 China Unicom>",
   "quark_logged_in": true,
   "alist_online": true,
   "rclone_rc_online": true,
@@ -524,6 +591,438 @@ quark-media status
 ```
 
 **`quark_logged_in` 必须 true，`org` 必须是运营商而不是机房。** 这两条不过，后面全白搭。
+
+---
+
+## 7.5 本地缓存：为什么必须开
+
+这一节是整套系统能不能流畅播放的**命门**。前面 7.1~7.4 只是让它「能跑」，这一节决定它「能不能看」。
+
+**先给结论，别把顺序搞反：**
+
+1. **主力是 7.6 的自动预取守护**。装好之后，用户一点播放，后面 8 集自动往缓存里搬，看完不用管，48 小时不碰自动删。日常零操作。
+2. **7.5 讲的是缓存本身怎么配**（rclone 参数、容量、故障处理）。7.6 的预取器完全建立在 7.5 的 VFS 缓存之上——7.5 没配对，7.6 装了也白装。
+3. **7.5.4 手动预热只是补充手段**。用于「今晚要在客厅放一部冷片」这种一次性场景，不是常态。
+
+### 7.5.1 为什么必须有缓存
+
+网盘是**随机读**的。播放器播 4K 时不会老实从头顺序读，它会 seek：跳片头、拖进度条、跳下一集。每一次 seek 都是一次跨公网 HTTP Range 请求。
+
+不开缓存的后果：
+- 拖进度条卡 5~10 秒
+- 播放器频繁超时重试
+- 夸克 CDN 对频繁 Range 请求限流，直接返回 403
+
+rclone 的 `--vfs-cache-mode full` 会把**读过的数据块留在本地磁盘**，第二次 seek 直接命中本地，这才是「本地 NAS 手感」的来源。
+
+### 7.5.2 实测参数（照抄即可）
+
+这是家里服务器上**真实在跑**的 systemd 配置：
+
+```bash
+sudo tee /etc/systemd/system/rclone-quark.service > /dev/null <<'EOF'
+[Unit]
+Description=rclone mount Quark via Alist WebDAV
+After=network-online.target nas-alist.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=root
+ExecStart=/usr/bin/rclone mount alist: /srv/backups/nas/quark \
+  --config /root/.config/rclone/rclone.conf \
+  --allow-other \
+  --vfs-cache-mode full \
+  --cache-dir /srv/backups/nas/vfs_cache \
+  --vfs-read-ahead 2G \
+  --vfs-cache-max-size 50G \
+  --vfs-cache-max-age 48h \
+  --vfs-cache-poll-interval 1m \
+  --buffer-size 64M \
+  --vfs-read-chunk-size 32M \
+  --vfs-read-chunk-size-limit 2G \
+  --rc --rc-no-auth --rc-addr 127.0.0.1:5572
+ExecStop=/bin/fusermount -uz /srv/backups/nas/quark
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now rclone-quark
+```
+
+**10 个参数逐个解释，重点看最后一列：**
+
+| # | 参数 | 值 | 作用 | 调错会怎样 |
+|---|---|---|---|---|
+| 1 | `--vfs-cache-mode` | `full` | 读写都缓存，支持 seek | 用 `off` 则 4K 完全没法拖进度，播到一半直接报错 |
+| 2 | `--cache-dir` | `/srv/backups/nas/vfs_cache` | 缓存落大容量盘 | 落系统盘会写满根分区，整机起不来 |
+| 3 | `--vfs-read-ahead` | `2G` | 顺序播放时预读 2G | 太小（如默认 128M）会频繁回源，高码率 4K 卡成 PPT；太大吃内存 |
+| 4 | `--vfs-cache-max-size` | `50G` | 缓存硬上限 | 不设上限会吃光磁盘；设太小（如 10G）一部 4K 都存不下 |
+| 5 | `--vfs-cache-max-age` | `48h` | 48 小时没访问就淘汰 | 太短（如 2h）刚看完就删，回看又要回源；太长占地方 |
+| 6 | `--vfs-cache-poll-interval` | `1m` | 每分钟扫一次缓存目录做淘汰 | 设成 `0` 关掉扫描，缓存会一直涨到 `max-size` 才被动清 |
+| 7 | `--buffer-size` | `64M` | 单次读内存缓冲 | 太小网络一抖动就卡；太大每个打开的文件都吃 64M 内存 |
+| 8 | `--vfs-read-chunk-size` | `32M` | 初始分块大小 | 太小（如 1M）请求数爆炸被夸克限流；太大首播起播慢 |
+| 9 | `--vfs-read-chunk-size-limit` | `2G` | 分块自动放大的上限 | 不设会无限增长，单次请求拖到超时 |
+| 10 | `--rc --rc-no-auth --rc-addr` | `127.0.0.1:5572` | 开 HTTP 控制口，供刷新和 `vfs/forget` 用 | 不绑 `127.0.0.1` 等于把文件系统操作权交给整个局域网 |
+
+> ⚠️ `--rc-no-auth` 只在本机回环安全。**绝对不要**把 `--rc-addr` 改成 `0.0.0.0`。
+
+### 7.5.3 缓存占多大空间（实测）
+
+```
+$ du -sh /srv/backups/nas/vfs_cache
+48K     ← 空闲时几乎为 0
+
+$ ls /srv/backups/nas/vfs_cache
+vfs  vfsMeta
+
+$ df -h /srv/backups
+458G 总容量，449.26G 可用
+```
+
+**空闲时缓存目录基本是空的**，只有实际播放过的文件才会落盘。一部 4K 电影完整看完约占 15~25G（取决于码率），看完 48 小时后自动淘汰。
+
+所以 `--vfs-cache-max-size 50G` 大约能同时缓存 **2~3 部 4K 片**，够用且不会撑爆盘。想缓存更多就调大这个值，同时把 7.6 的 `--max-cache-gb` 一起调大（始终比 rclone 上限低 5G）。
+
+### 7.5.4 手动预热（补充手段，不是主力）
+
+> 日常播放**不需要**手动预热，那是 7.6 自动预取干的活。这一节只在两种情况下用：
+> 1. 今晚要在客厅大屏给客人放一部冷片，不想有首播那几秒等待
+> 2. 7.6 的服务暂时没装或挂了，临时救场
+
+把文件顺序读一遍，数据就落进 VFS 缓存了。本仓库提供 `scripts/warmup_cache.py`：
+
+```bash
+# 预热单部片
+python3 scripts/warmup_cache.py "/srv/backups/nas/quark/电影/沙丘2 (2024)/Dune.Part.Two.2024.2160p.mkv"
+
+# 预热整个目录（递归找视频文件）
+python3 scripts/warmup_cache.py --dir "/srv/backups/nas/quark/电影/沙丘2 (2024)"
+
+# 先看会读哪些文件，不实际读
+python3 scripts/warmup_cache.py --dir "/srv/backups/nas/quark/电视剧/银魂" --dry-run
+
+# 调分块和磁盘安全阀
+python3 scripts/warmup_cache.py <file> --chunk-mb 16 --min-free-gb 20
+```
+
+**实测机制：**
+
+1. 按 **16MB 分块**顺序 `read()` 整个文件
+2. 每 5 秒打印一次进度：百分比 / 已读 MB / 当前速度 / 平均速度
+3. **磁盘安全阀**：剩余空间 < 20GB 立即中止
+4. 状态实时写入 `/tmp/warmup_status.json`
+5. 读完后 VFS 缓存里就有完整数据，正式播放零等待
+
+实测速度取决于夸克 CDN 给你的带宽，通常 15~40 MB/s。一部 20G 的 4K 片预热约 10~20 分钟。
+
+> ⚠️ **预热不要并发跑多部**。并发会把家宽下行打满，同时触发夸克限流。串行一部一部来。
+> ⚠️ 预热**只在局域网场景有意义**。远程播放不走家里中转（见铁律 2），预热了也用不上。
+> ⚠️ `warmup_cache.py` 的磁盘检测走的是 `/proc/mounts` 判断 FUSE 再回退真实盘（见 7.6.6），不是裸 `shutil.disk_usage()`。如果你用的是网上抄来的老脚本，那个安全阀是失效的——它以为你有 1PB。
+
+### 7.5.5 缓存出问题怎么修
+
+| 症状 | 原因 | 处理 |
+|---|---|---|
+| `Transport endpoint is not connected` | FUSE 挂载掉了（rclone 崩了/被 OOM） | `sudo fusermount -uz /srv/backups/nas/quark && sudo systemctl restart rclone-quark` |
+| 缓存目录涨到 50G 不降 | `--vfs-cache-max-age` 太长，或 poll 关了 | 改 24h，或手动 `rclone rc vfs/forget` |
+| 播放卡但网速正常 | `--vfs-read-ahead` 太小 | 调到 2G |
+| 拖进度条一直转圈 | 没开 `--vfs-cache-mode full` | 改 full 后重启服务 |
+| 系统盘被写满 | `--cache-dir` 指向了系统盘 | 迁到 `/srv/backups`，清空旧目录 |
+| 缓存盘满了但 `du` 只有几 G | 挂载点残留的 deleted 文件占着句柄 | `sudo systemctl restart rclone-quark` |
+
+### ✅ 验收
+```bash
+# 1. 服务活着
+systemctl is-active rclone-quark && echo ACTIVE
+
+# 2. 挂载点可读
+ls /srv/backups/nas/quark/ && echo MOUNT_OK
+
+# 3. rc 口通
+curl -s -X POST http://127.0.0.1:5572/core/version | head -c 100
+
+# 4. 缓存参数真的生效了（看进程命令行）
+ps aux | grep "[r]clone mount" | grep -o "\-\-vfs-cache-mode [a-z]*"
+# 期望输出：--vfs-cache-mode full
+
+# 5. 缓存上限与目录确认
+ps aux | grep "[r]clone mount" | grep -o "\-\-vfs-cache-max-size [0-9A-Z]*"
+ps aux | grep "[r]clone mount" | grep -o "\-\-cache-dir [^ ]*"
+# 期望：--vfs-cache-max-size 50G / --cache-dir /srv/backups/nas/vfs_cache
+
+# 6. 缓存盘空间
+du -sh /srv/backups/nas/vfs_cache
+df -h /srv/backups | tail -1
+```
+
+---
+
+## 7.6 按需滑动窗口预取 + 48h TTL 淘汰
+
+7.5 解决了「读过的东西留着」，但没解决「还没读的东西怎么提前搬过来」。用户连看三集，第三集起播还是要等回源——这就是 7.6 要补的一环。
+
+**一个常驻守护进程**，盯着 Jellyfin 的播放会话：谁开始看某集，就把他**后面 8 集**（含当前集共 9 集）串行预热进 VFS 缓存；48 小时没人碰的缓存自动删。
+
+### 7.6.0 先看这三个数字
+
+| 问题 | 默认值 | 说明 |
+|---|---|---|
+| 能占多大缓存 | 50G（rclone 硬上限）/ 45G（预取器提前暂停） | 按 4K 单片 15~25G 算，约 2~3 部 |
+| 多久失效 | 48 小时未被访问 | 每 30 分钟扫一次缓存目录 |
+| 看完会自动缓存后续吗 | 会，往后预取 8 集 | 含当前集共 9 集 |
+
+两个上限的关系是**故意错开的**：预取器在 45G 就停手，给 rclone 留 5G 缓冲，避免预取器一边写、rclone 一边按 50G 上限淘汰，互相打架。
+
+### 7.6.1 工作机制
+
+1. **每 6 秒** GET 一次 Jellyfin `/Sessions`，只看 `NowPlayingItem.Type == "Episode"` 的会话（电影不预取，电影是单文件，预读就够）。
+2. 发现用户开始播某集（`SeriesId` + 季 + 集变了），调 `find_window_for_episode(series_id, season, ep, 8)`（仓库副本里函数名是 `find_window`），从 Jellyfin 的剧集列表里算出**从当前集往后 8 集**的宿主机路径，含当前集共 9 条。Jellyfin 给的是容器内路径 `/media/quark/...`，脚本按 `QUARK_MOUNT` 前缀映射回宿主机。
+3. 把这 9 条塞进 `queue.Queue`，由**单个后台 worker 线程串行预热**——绝不并发，并发会打满家宽并触发夸克限流。
+4. 每次真正动手前查**两道门禁**：磁盘剩余 < 20G 暂停；VFS 缓存已占 > 45G 暂停。任一触发就跳过本集，等下一轮。
+5. 每 **30 分钟**扫一遍 `vfs_cache/vfs/alist` 下所有文件，`atime` 和 `mtime` 取**较新**的那个（防止 noatime 挂载误删），超过 48 小时未访问就 `unlink`，顺带删掉因此变空的目录。
+6. 全程状态写 JSON（默认 `/tmp/prefetch_status.json`），可被外部读取监控。
+
+预热本身是 4MB 分块顺序 `read()`，让 rclone 的 `--vfs-read-ahead` 顺着把块拉进缓存。
+
+**跟「一次全下」的区别**：它不下载整季，只下当前集往后 8 集。看完第 1 集，窗口是 1~9；看到第 5 集，窗口推到 5~13。用户永远在「已缓存」区间里播，磁盘上永远只有 9 集左右。
+
+### 7.6.2 部署（照抄可跑）
+
+先把脚本放到固定位置。本仓库的副本是 `scripts/prefetch_daemon.py`：
+
+```bash
+sudo mkdir -p /srv/apps/nas/scripts
+sudo cp scripts/prefetch_daemon.py /srv/apps/nas/scripts/
+sudo chmod +x /srv/apps/nas/scripts/prefetch_daemon.py
+```
+
+> 生产机上的文件名是 `ondemand_prefetch.py`，服务名是 `jellyfin-ondemand-prefetch.service`。名字无所谓，**路径要和下面 `ExecStart` 里一致**。
+
+```bash
+sudo tee /etc/systemd/system/jellyfin-prefetch.service > /dev/null <<'EOF'
+[Unit]
+Description=Jellyfin 按需滑动窗口预取 + 48h TTL 缓存淘汰
+After=network-online.target rclone-quark.service
+Wants=network-online.target rclone-quark.service
+
+[Service]
+Type=simple
+User=root
+Environment=JELLYFIN_URL=http://127.0.0.1:8096
+Environment=JELLYFIN_API_KEY=<在 Jellyfin 后台创建的 API Key>
+Environment=QUARK_MOUNT=/srv/backups/nas/quark
+Environment=VFS_CACHE=/srv/backups/nas/vfs_cache
+ExecStart=/usr/bin/python3 /srv/apps/nas/scripts/prefetch_daemon.py \
+  --window 8 \
+  --ttl 48 \
+  --max-cache-gb 45 \
+  --min-free-gb 20 \
+  --status-file /tmp/prefetch_status.json
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now jellyfin-prefetch.service
+```
+
+几点必须对上：
+
+- `User=root`：要读 `/srv/backups/nas/quark` 这个 FUSE 挂载点，非 root 需要 `--allow-other` 且 uid 匹配，直接用 root 最省事。
+- `After=` 必须包含 `rclone-quark.service`，否则开机时挂载还没起来，预取器一启动就报「文件不存在」。
+- `KillSignal=SIGTERM`：脚本注册了 SIGTERM 处理，会优雅退出，不会留下半截写入。
+- API Key 不要写进 git。想避免写进 unit 文件，把 4 行 `Environment=` 换成 `EnvironmentFile=/etc/default/jellyfin-prefetch`，文件权限设 `chmod 600`。
+
+### 7.6.3 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `JELLYFIN_URL` | `http://127.0.0.1:8096` | Jellyfin 地址，同机就是回环 |
+| `JELLYFIN_API_KEY` | 空（必填） | 缺了直接 `sys.exit` 报错。在 Jellyfin 后台「控制台 → API 密钥」创建 |
+| `QUARK_MOUNT` | `/srv/backups/nas/quark` | 宿主机上的 rclone 挂载点。Jellyfin 里的 `/media/quark` 会按这个前缀映射回宿主机路径 |
+| `VFS_CACHE` | `/srv/backups/nas/vfs_cache` | rclone 的 `--cache-dir`，TTL 清理和缓存占用统计都扫这里 |
+
+> ⚠️ `QUARK_MOUNT` 必须和 Jellyfin 容器里的媒体路径对得上。本仓库 compose 里是 `- /srv/backups/nas/quark:/media/quark:ro`，所以脚本约定把 `/media/quark` 前缀剥掉再拼 `QUARK_MOUNT`。**改了 compose 的挂载路径，这里要同步改。**
+
+### 7.6.4 参数调优
+
+| 参数 | 默认 | 调大会怎样 | 调小会怎样 |
+|---|---|---|---|
+| `--window` | `8` | 缓存更多集，用户跳着看也不回源；但一次要搬的数据更多，缓存更快撞 45G 门禁 | 设 0 等于只缓存当前集（等于没预取）；设 1~2 只缓冲一两集，用户连看就回源 |
+| `--ttl` | `48`（小时） | 缓存留得久，隔天回看还在；但占盘更久，容易一直贴着 45G 上限 | 小于 12 时当天没看完的剧第二天要重新回源；小于 1 时 TTL 清理会和正在播的播放器抢文件 |
+| `--max-cache-gb` | `45` | 能同时缓存更多片；但必须始终比 rclone 的 `--vfs-cache-max-size` 低至少 5G，否则两边互相淘汰 | 太低（如 20G）一部 4K 都存不完整，预取白做 |
+| `--min-free-gb` | `20` | 更保守，磁盘更安全；但缓存盘本来只剩 30G 时会一直暂停不干活 | 低于 5 时有写满缓存盘的风险，写满后 rclone 挂载会整个卡死 |
+
+另外三个默认值**不要动**：
+
+| 参数 | 默认 | 为什么不动 |
+|---|---|---|
+| `--chunk-mb` | `4` | 比 rclone 的 `--vfs-read-chunk-size 32M` 小，一次读只覆盖单个 chunk，不跨块；调大反而让单次读等更久 |
+| `--poll-sec` | `6` | 再小就是空转 Jellyfin API，对发现新会话没有实际收益 |
+| `--ttl-check-sec` | `1800` | 每 30 分钟扫一次，够用且不占磁盘 IO；调到几分钟会让缓存盘一直处于扫描状态 |
+
+**换算参考**：`--window 8` + 45G 上限，对 4K 剧（单集约 3~5G）刚好是 9 集约 30~45G，卡在门禁边上。如果你主要看 4K 剧，把 `--window` 降到 5~6 更稳；看 1080p（单集 1~2G）可以拉到 12。
+
+### 7.6.5 状态文件怎么读
+
+```bash
+cat /tmp/prefetch_status.json | python3 -m json.tool
+```
+
+生产机上实测长这样：
+
+```json
+{
+  "state": "idle",
+  "current_playing": null,
+  "window_targets": [
+    {"name": "银魂S03E300 ...", "episode": 300},
+    {"name": "...", "episode": 301}
+  ],
+  "completed_cache": [300, 301, 302, 303, 304, 305, 306, 307, 308],
+  "disk_free_gb": 449.26,
+  "vfs_cache_stats": {"bytes_used": 301985792, "gb_used": 0.28, "files": 1}
+}
+```
+
+字段含义：
+
+| 字段 | 含义 | 怎么用 |
+|---|---|---|
+| `state` | `idle` / `prefetching` | 长期卡在 `prefetching` 说明某集读不动（文件损坏或网盘限流），看日志 |
+| `current_playing` | 当前会话：用户 / 剧名 / 季 / 集 / 设备 | `null` = 没人在播 |
+| `window_targets` | 本次算出来的窗口（9 条，含当前集） | **注意：`state: idle` 时它仍然挂着**，保留上一次的窗口，不是 bug |
+| `completed_cache` | 本轮已预热完成的集号 | 用来确认「往后 8 集」真的搬完了 |
+| `disk_free_gb` | 缓存盘剩余 | 低于 20 就该清了 |
+| `vfs_cache_stats` | 缓存占用：字节 / GB / 文件数 | `gb_used` 超过 45 就会触发门禁暂停 |
+
+> 字段名两种写法都出现过：生产机是 `vfs_cache_stats`（含 `bytes_used` / `gb_used` / `files`），本仓库脚本写的是标量 `vfs_cache_gb`。含义一样，读的时候两个都认。
+
+### 7.6.6 坑：FUSE 上的 `statvfs` 会撒谎
+
+**这是最容易踩且最难发现的一个坑。**
+
+如果预热脚本用 `shutil.disk_usage()` 或 `os.statvfs()` 判断「磁盘还剩多少」，而传入的路径在 rclone 挂载点里面（比如 `/srv/backups/nas/quark/电影`），返回的**不是本地磁盘，是网盘配额**。
+
+实测返回：**恰好 1048576 GB = 1 PB**。
+
+后果：磁盘安全阀彻底失效——脚本永远认为有 1PB 可用，`--min-free-gb` 形同虚设，缓存盘写满之后 rclone 挂载整个卡死，播放器全部报 `Transport endpoint is not connected`。
+
+**正确做法**：先判断路径是不是落在 FUSE 挂载点里。读 `/proc/mounts`，找 `fstype` 以 `fuse` 开头的挂载点，路径命中就**退回检查真实缓存盘目录**（`VFS_CACHE` 的父目录，或 `/`），而不是查挂载点本身。
+
+```python
+def _is_fuse_path(p) -> bool:
+    s = str(Path(p))
+    with open("/proc/mounts", "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mnt = parts[1].rstrip("/") or "/"      # 挂载点结尾去掉 /，根挂载特判
+            fstype = parts[2]
+            if not fstype.startswith("fuse"):
+                continue
+            # 注意：挂载点自身也要算命中，不能只判前缀
+            if s == mnt or s.startswith(mnt.rstrip("/") + "/"):
+                return True
+    return False
+```
+
+> 别写成只判 `startswith(mnt + "/")`——那样路径**正好等于**挂载点（`/srv/backups/nas/quark` 本身，不带子目录）时匹配不上，`statvfs` 照样返回 1PB。挂载点自身必须单独判一次。
+
+修好之后实测输出（同一台机、同一时刻，三个路径对比）：
+
+```
+/srv/backups/nas/quark/电影   FUSE=True   free=449.26 GB
+/srv/backups/nas/vfs_cache    FUSE=False  free=449.26 GB
+/                             FUSE=False  free=71.52 GB
+```
+
+第一条在挂载点里，走的是回退逻辑（查 `/srv/backups`）；后两条是真实本地磁盘。三条都是可信数字，没有 1PB。
+
+本仓库的 `scripts/warmup_cache.py` 按这个逻辑处理（它总是被传入挂载点**内部**的文件路径，前缀匹配就能命中）。**你自己写新脚本时必须照做**，否则安全阀是假的。
+
+最容易漏的正是上面那条：预取器统计磁盘时传的往往是**挂载点本身**（`$QUARK_MOUNT`，不带子目录），而不是它下面的文件。前缀匹配 `startswith(mnt + "/")` 在这种情况下返回 False，`statvfs` 照样拿到 1PB。所以判断函数必须**先单独比一次相等**。
+
+### 7.6.7 坑：`quarkpan` 的配置目录会跟着 cwd 跑
+
+`quarkpan` 的 `get_config_dir()` 在**没设** `QUARK_CONFIG_DIR` 时退回 `Path.cwd() / "config"`——是**当前工作目录**，不是脚本所在目录。
+
+后果：从别的目录调用（cron、systemd、`ssh host 'cd / && ...'`）就读不到 `cookies.json`，`status` 里 `quark_logged_in` 永远是 `false`，看起来像「登录失效了」，其实只是找错目录。
+
+**解决**：脚本里显式兜底设这个环境变量，别依赖 cwd。
+
+```python
+os.environ.setdefault("QUARK_CONFIG_DIR", "/srv/apps/quark-media/config")
+```
+
+systemd unit 里也可以直接写 `Environment=QUARK_CONFIG_DIR=/srv/apps/quark-media/config`。
+
+> 判断方法：`quark_logged_in: false` 但 `config/cookies.json` 明明存在且没过期 → 十有八九是这个坑。
+
+### ✅ 验收
+```bash
+# 1. 服务在跑
+systemctl is-active jellyfin-prefetch.service && echo ACTIVE
+# 期望：active
+
+# 2. 启动日志没有报错（应能看到连上 Jellyfin）
+journalctl -u jellyfin-prefetch.service -n 20 --no-pager
+
+# 3. 状态文件存在且在刷新（updated_at 应是 30 秒内）
+ls -l /tmp/prefetch_status.json
+python3 -m json.tool /tmp/prefetch_status.json
+python3 - <<'PY'
+import json
+d = json.load(open("/tmp/prefetch_status.json"))
+print("state        :", d.get("state"))
+print("updated_at   :", d.get("updated_at"))
+print("disk_free_gb :", d.get("disk_free_gb"))
+print("window       :", len(d.get("window_targets") or []), "条")
+PY
+
+# 4. 磁盘数字必须可信（不能是 1048576，那是 1PB，说明踩了 FUSE 坑）
+python3 - <<'PY'
+import os
+from pathlib import Path
+def is_fuse(p):
+    s = str(p)
+    for line in open("/proc/mounts", encoding="utf-8"):
+        parts = line.split()
+        if len(parts) < 3 or not parts[2].startswith("fuse"):
+            continue
+        mnt = parts[1].rstrip("/")
+        if s == mnt or s.startswith(mnt + "/"):
+            return True
+    return False
+
+for path in ["/srv/backups/nas/quark/电影", "/srv/backups/nas/vfs_cache", "/"]:
+    p = Path(path)
+    if not p.exists():
+        print(f"{path:32s} 路径不存在，跳过"); continue
+    fuse = is_fuse(p)
+    st = os.statvfs("/srv/backups" if fuse else p)   # FUSE 上退回真实盘
+    print(f"{path:32s} FUSE={str(fuse):5s} free={st.f_bavail*st.f_frsize/1024**3:.2f} GB")
+PY
+# 期望形如（三条 free 必须都是几十~几百 GB 的量级）：
+# /srv/backups/nas/quark/电影       FUSE=True  free=449.26 GB
+# /srv/backups/nas/vfs_cache        FUSE=False free=449.26 GB
+# /                                 FUSE=False free=71.52 GB
+# 任何一条打出 1048576 或 1048576.00 GB，就是踩了 FUSE 坑。
+
+# 5. 端到端：在 Jellyfin 里播一集，10 秒内应看到 state 变成 prefetching
+watch -n 2 'cat /tmp/prefetch_status.json | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[\"state\"], len(d.get(\"completed_cache\") or []), d.get(\"disk_free_gb\"))"'
+```
+
+**这一节算过，要同时满足三条：** 服务 `active`、状态文件 30 秒内刷新过、`disk_free_gb` 是个像 449 而不是 1048576 的数字。第三条不过，说明磁盘检测踩了 FUSE 坑，安全阀是假的，必须回头修脚本。
 
 ---
 
@@ -554,6 +1053,113 @@ quark-media save "https://pan.quark.cn/s/xxxxxxxx" "" "视频/电影/沙丘2 (20
 > ⚠️ **实测坑（2026-12 验证）**：`s.panhunt.com/api/search` 已经需要认证令牌，公开调用返回
 > `{"code":"AUTH_TOKEN_MISSING","error":"未授权：缺少认证令牌"}`（HTTP 401）。
 > 老教程里的「直接 GET 就能搜」已经失效。所以本 skill 统一走 PanSou 协议。
+
+---
+
+## 8.5 非网盘抓取：网盘没有的片怎么办
+
+主链路是「网盘转存」，但总有些片网盘里根本没有：冷门老片、刚上映的、下架的、或者分享全被和谐了。这时候需要**直接从源头抓**。
+
+**先说清楚现状**：本 skill 的主脚本 `quark_media.py` **只做网盘转存，不做直接抓取**。下面这些是独立的兜底工具，需要你按需单独调。生产环境里 `ffmpeg` 和 `N_m3u8DL-RE` 已经装好了（见第 0 节工具表），但没有封装成自动化流程——因为这类抓取**源站变化极快，封装了也很快失效**。
+
+### 8.5.1 三种兜底手段对比
+
+| 手段 | 工具 | 适用 | 速度 | 稳定性 |
+|---|---|---|---|---|
+| m3u8 在线流嗅探 | `N_m3u8DL-RE` | AppleCMS 采集站、网页播放器 | 快（多线程） | 中，源站常换域名 |
+| 磁力 / BT | qBittorrent（**未装**） | 老片、原盘、PT 站 | 慢，看种子热度 | 高，但需做种 |
+| 直链 HTTP | `curl` / `aria2` | 已知直链 | 快 | 取决于源 |
+
+### 8.5.2 m3u8 抓取（N_m3u8DL-RE 0.6.0）
+
+先装（生产环境已有）：
+
+```bash
+# 官方 release 拿 linux-x64 单文件
+wget -qO /tmp/re.tar.gz https://github.com/nilaoda/N_m3u8DL-RE/releases/latest/download/N_m3u8DL-RE_v0.6.0_linux-x64_20241201.tar.gz
+tar -xzf /tmp/re.tar.gz -C /tmp && sudo mv /tmp/N_m3u8DL-RE /usr/local/bin/ && chmod +x /usr/local/bin/N_m3u8DL-RE
+N_m3u8DL-RE --version
+```
+
+**用法**（实测参数，来自 `--help`）：
+
+```bash
+N_m3u8DL-RE "https://example.com/playlist.m3u8" \
+  --save-dir /srv/backups/nas/movies \
+  --save-name "沙丘2.2024.1080p" \
+  --tmp-dir /srv/backups/nas/downloads \
+  -mt \
+  -M format=mp4
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--save-dir` | 成品输出目录（放本地媒体盘，**不是**网盘挂载点） |
+| `--save-name` | 输出文件名，**必须符合 Jellyfin 命名规范** |
+| `--tmp-dir` | 分片临时目录，要够大 |
+| `-mt` | 音视频字幕并发下载（**必开**，否则慢一倍） |
+| `-M format=mp4` | 下完自动用 ffmpeg 混流成 mp4 |
+| `-H "Cookie: xxx"` | 需要登录的站，带上 cookie |
+| `--key KID:KEY` | 加密流（DRM）解密，需自己拿 key |
+
+> ⚠️ **怎么拿到 m3u8 地址**：浏览器 F12 → Network → 筛 `m3u8` → 播放一下 → 复制请求 URL。这一步无法自动化，各站差异太大。
+> ⚠️ **不要抓有 DRM 的**（Netflix/Disney+ 等）。`--key` 只对自家加密的源有效，商业 DRM 抓不了也不该抓。
+
+### 8.5.3 磁力 / BT（需要自己装 qBittorrent）
+
+生产环境**没装**，因为主链路用不到。要补：
+
+```bash
+# 方式一：宿主机装
+sudo apt install -y qbittorrent-nox
+sudo systemctl enable --now qbittorrent-nox
+# WebUI 默认 http://<IP>:8080，首次登录 admin/adminadmin
+
+# 方式二：容器
+docker run -d --name qbittorrent \
+  -p 8080:8080 -p 6881:6881 -p 6881:6881/udp \
+  -v /srv/backups/nas/downloads:/downloads \
+  -e PUID=1000 -e PGID=1000 \
+  --restart unless-stopped \
+  lscr.io/linuxserver/qbittorrent:latest
+```
+
+下载目录设成 `/srv/backups/nas/downloads`，Jellyfin 把它加进媒体库即可。
+
+### 8.5.4 关键红线：本地下载的片子**不要传回网盘**
+
+很多人第一反应是「下好了传网盘省空间」。**千万别**。
+
+- 上传一部 20G 的 4K 片 = 家宽上行跑满几小时
+- 上下行严重不对称 = **100% 触发 PCDN 风控**
+- 后果：限速 5Mbps / 断网 / 被要求签保证书
+
+正确做法：**本地下载的就放本地**。Jellyfin 支持多路径聚合，网盘挂载的 `quark/` 和本地的 `movies/` 同时加进同一个媒体库，用户侧看不出区别。
+
+```bash
+# Jellyfin 媒体库同时加两个路径
+/media/quark/电影      ← 网盘（挂载点）
+/media/movies          ← 本地下载
+```
+
+### 8.5.5 为什么不做成全自动
+
+你可能会问：为什么不把「搜不到就自动抓」串起来？
+
+因为：
+1. **m3u8 地址无法可靠自动获取**，各站播放器实现不同，且经常改
+2. **采集站域名每周都在换**，硬编码的源列表活不过一个月
+3. 自动抓取容易踩到盗版/侵权内容，**责任在部署者**
+
+所以这块**设计成手动兜底**：Agent 告诉你「网盘没有，你可以给我一个 m3u8 或磁力链接」，你给了它才抓。这样责任边界清晰，也不会因为源站变化导致整个系统报错。
+
+### ✅ 验收
+```bash
+ffmpeg -version | head -1
+N_m3u8DL-RE --version
+# qbittorrent 可选
+command -v qbittorrent-nox || echo "qbt 未装（正常，主链路不需要）"
+```
 
 ---
 
@@ -609,10 +1215,10 @@ quark-media refresh "视频/电影/沙丘2 (2024)"
 WebDAV 填法（以 Alist 为例）：
 ```
 协议：WebDAV
-地址：http://192.168.1.13:5244/dav
+地址：http://<本机局域网IP>:5244/dav
 路径：/夸克网盘/视频
 账号：admin
-密码：你的Alist密码
+密码：<你在4.2节设置的Alist密码>
 ```
 
 ---

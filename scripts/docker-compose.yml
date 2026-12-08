@@ -22,7 +22,7 @@ services:
       - "8096:8096"
     environment:
       - TZ=Asia/Shanghai
-      - JELLYFIN_PublishedServerUrl=http://192.168.1.13:8096
+      - JELLYFIN_PublishedServerUrl=http://${LAN_IP}:8096
     volumes:
       - /srv/nas/appdata/jellyfin/config:/config
       - /srv/nas/appdata/jellyfin/cache:/cache
