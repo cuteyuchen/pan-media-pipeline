@@ -66,6 +66,234 @@ def _quark_client_cls():
         )
     return QuarkClient
 
+
+# ---------------------------------------------------------------------------
+# 0. 登录态：以服务端返回码为准，本地 expires_at 只当提示
+#
+# ⚠️ 坑（实测踩过）：quarkpan 的 QuarkAuth._load_cookies() 只看本地
+#    cookies.json 里的 expires_at 时间戳，过期就直接返回 None，
+#    于是 QuarkClient.is_logged_in() 报 false。
+#    但夸克服务端**不会**因为本地时间戳过期而吊销会话——同一份 cookie
+#    打 /file/sort 依然 code=0 能列目录。结果 status/search/save 全部误报
+#    「未登录」，还会去走扫码流程。
+#
+#    结论：本地时间戳不能当门禁。真正的判定是拿 cookie 打一次轻量只读
+#    接口看返回码：code=0 → 已登录；401/403/31001 → 真未登录；
+#    连不上 → unknown（不能误报成未登录）。
+# ---------------------------------------------------------------------------
+QUARK_API_BASE = "https://drive-pc.quark.cn/1/clouddrive"
+
+# 探针用最小的只读接口：列根目录 1 条。不读内容、不写、不改。
+QUARK_PROBE_PATH = "/file/sort"
+QUARK_PROBE_PARAMS = {
+    "pr": "ucpro",
+    "fr": "pc",
+    "pdir_fid": "0",
+    "_page": 1,
+    "_size": 1,
+    "_fetch_total": 1,
+}
+
+# 明确代表「会话不认了」的业务码（31001 = require login [guest]）
+QUARK_AUTH_ERROR_CODES = {31001, 31002, 31003, 31004, 401, 403}
+
+
+def _fmt_ts(ts: Optional[int]) -> Optional[str]:
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    try:
+        import datetime
+
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def load_cookie_meta(config_dir: Optional[str] = None) -> Dict[str, Any]:
+    """读本地 cookies.json，返回 cookie 串 + 元数据。
+
+    只读文件，不做任何过期判断——判断权交给服务端。
+    绝不返回/打印 cookie 的值，只给条数、字段名和长度。
+    """
+    cdir = Path(config_dir or os.environ.get("QUARK_CONFIG_DIR") or DEFAULT_CONFIG_DIR)
+    path = cdir / "cookies.json"
+    meta: Dict[str, Any] = {
+        "config_dir": str(cdir),
+        "cookies_file": str(path),
+        "exists": path.exists(),
+        "cookie_string": None,
+        "cookie_count": 0,
+        "cookie_names": [],
+        "expires_at": None,
+        "expires_at_human": None,
+        "timestamp": None,
+        "timestamp_human": None,
+        "local_expired": None,
+    }
+    if not path.exists():
+        return meta
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        meta["read_error"] = f"{type(exc).__name__}: {exc}"
+        return meta
+
+    items = data if isinstance(data, list) else data.get("cookies", [])
+    if not isinstance(items, list):
+        items = []
+
+    pairs = []
+    names = []
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        name, value = c.get("name"), c.get("value")
+        if name and value is not None:
+            names.append(name)
+            pairs.append(f"{name}={value}")
+
+    meta["cookie_names"] = names
+    meta["cookie_count"] = len(pairs)
+    meta["cookie_string"] = "; ".join(pairs) if pairs else None
+
+    if isinstance(data, dict):
+        meta["expires_at"] = data.get("expires_at")
+        meta["timestamp"] = data.get("timestamp")
+        meta["expires_at_human"] = _fmt_ts(data.get("expires_at"))
+        meta["timestamp_human"] = _fmt_ts(data.get("timestamp"))
+        exp = data.get("expires_at")
+        if isinstance(exp, (int, float)) and exp > 0:
+            import time as _time
+
+            meta["local_expired"] = int(_time.time()) > exp
+    return meta
+
+
+def check_quark_session(timeout: int = 10) -> Dict[str, Any]:
+    """拿本地 cookie 打一次只读探针，以服务端返回码判定登录态。
+
+    返回：
+      {"logged_in": True,  "state": "true",    ...}  服务端确认有效
+      {"logged_in": False, "state": "false",   "reason": "cookie_expired"|"no_cookie"}
+      {"logged_in": None,  "state": "unknown", "reason": "network_error"|"api_error"}
+
+    **绝不触发登录流程**：status 调用它时必须能立刻返回。
+    """
+    meta = load_cookie_meta()
+    out: Dict[str, Any] = {
+        "state": "unknown",
+        "logged_in": None,
+        "reason": None,
+        "config_dir": meta["config_dir"],
+        "cookies_file": meta["cookies_file"],
+        "cookie_count": meta["cookie_count"],
+        "cookie_names": meta["cookie_names"],
+        "local_expires_at": meta["expires_at_human"],
+        "local_timestamp": meta["timestamp_human"],
+        "local_expired": meta["local_expired"],
+        "note": None,
+    }
+
+    if not meta["exists"]:
+        out.update(
+            state="false",
+            logged_in=False,
+            reason="no_cookie",
+            note=f"未找到 {meta['cookies_file']}，请先扫码登录（quark_media.py login）",
+        )
+        return out
+
+    if not meta["cookie_string"]:
+        out.update(
+            state="false",
+            logged_in=False,
+            reason="no_cookie",
+            note="cookies.json 存在但没有可用 cookie 条目，请重新扫码登录",
+        )
+        return out
+
+    try:
+        resp = requests.get(
+            f"{QUARK_API_BASE}{QUARK_PROBE_PATH}",
+            params=QUARK_PROBE_PARAMS,
+            headers={"cookie": meta["cookie_string"]},
+            timeout=timeout,
+        )
+    except requests.exceptions.Timeout:
+        out.update(
+            state="unknown",
+            logged_in=None,
+            reason="network_error",
+            note=f"探针请求超时（{timeout}s），无法判断登录态——不是未登录",
+        )
+        return out
+    except requests.exceptions.RequestException as exc:
+        out.update(
+            state="unknown",
+            logged_in=None,
+            reason="network_error",
+            note=f"探针请求失败（{type(exc).__name__}），无法判断登录态——不是未登录",
+        )
+        return out
+
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {}
+    code = body.get("code") if isinstance(body, dict) else None
+    message = (body.get("message") if isinstance(body, dict) else "") or ""
+    out["http_status"] = resp.status_code
+    out["code"] = code
+
+    if resp.status_code == 200 and code == 0:
+        out.update(state="true", logged_in=True, reason=None)
+        if meta["local_expired"]:
+            out["note"] = (
+                "本地 expires_at 已过期，但服务端会话仍然有效——"
+                "建议重新导出 cookie 更新元数据（不改也能正常用）"
+            )
+        elif meta["local_expired"] is None:
+            out["note"] = "本地 cookies.json 缺少 expires_at 元数据，已按服务端返回判定为已登录"
+        return out
+
+    if resp.status_code in (401, 403) or code in QUARK_AUTH_ERROR_CODES:
+        out.update(
+            state="false",
+            logged_in=False,
+            reason="cookie_expired",
+            note=(
+                f"服务端拒绝会话（HTTP {resp.status_code}, code={code}"
+                f"{', ' + message[:60] if message else ''}），"
+                "cookie 已真实失效，请重新扫码：quark_media.py login"
+            ),
+        )
+        return out
+
+    out.update(
+        state="unknown",
+        logged_in=None,
+        reason="api_error",
+        note=f"探针返回无法判定的结果（HTTP {resp.status_code}, code={code}），不是未登录",
+    )
+    return out
+
+
+def make_quark_client():
+    """构造一个带 cookie 的 QuarkClient（不触发登录）。
+
+    ⚠️ 必须显式传 cookies：QuarkClient(auto_login=False) 的 cookies 是 None，
+    每个请求都不带 cookie，等于匿名调用，必 401。而且不能靠 auto_login=True，
+    那条路会在本地时间戳过期时进扫码流程，把 status 卡死。
+    """
+    meta = load_cookie_meta()
+    if not meta["cookie_string"]:
+        raise RuntimeError(
+            f"未找到可用 cookie（{meta['cookies_file']}），请先扫码登录：quark_media.py login"
+        )
+    return _quark_client_cls()(cookies=meta["cookie_string"], auto_login=False)
+
 # ---------------------------------------------------------------------------
 # 下游服务地址（全部走本机回环，不暴露公网）
 # ---------------------------------------------------------------------------
@@ -178,7 +406,7 @@ def verify_and_rank_shares(
     这一步是整个流程的关键：搜索结果里大量是失效链接、空目录、几十 MB 的
     引流假视频。必须真实调 get_share_token + get_share_info 才能过滤。
     """
-    client = _quark_client_cls()(auto_login=False)
+    client = make_quark_client()
     verified: List[Dict[str, Any]] = []
     auth_errors = 0
     net_errors = 0
@@ -225,8 +453,11 @@ def verify_and_rank_shares(
             # 不能把所有异常都当成「资源失效」静默吞掉：
             # cookie 过期抛的也是异常，吞掉后 search 返回 []，
             # 用户会以为「网上没这个片」，其实是自己没登录。
-            msg = str(exc).lower()
-            if any(k in msg for k in ("auth", "login", "token", "cookie", "401", "403")):
+            #
+            # 但也不能按消息子串猜——`get_share_token` 失败的消息里就带
+            # "token"，会被误判成认证失败，于是明明登录着却报「cookie 已过期」。
+            # 按异常类型判：只有 AuthenticationError 才算认证问题。
+            if _is_auth_error(exc):
                 auth_errors += 1
             else:
                 net_errors += 1
@@ -234,17 +465,34 @@ def verify_and_rank_shares(
 
     if auth_errors:
         print(
-            f"[WARN] {auth_errors} 条因认证失败被跳过，可能 cookie 已过期。"
-            f"先跑 `quark-media status` 确认 quark_logged_in。",
+            f"[WARN] {auth_errors} 条因认证失败被跳过，cookie 可能真的失效。"
+            f"先跑 `quark-media status` 看 quark_login_state。",
             file=sys.stderr,
         )
     if net_errors and not verified:
         print(
-            f"[WARN] {net_errors} 条全部请求失败，检查网络或网盘接口是否变更。",
+            f"[WARN] {net_errors} 条全部请求失败（分享失效/接口变更/网络），检查网络或网盘接口是否变更。",
             file=sys.stderr,
         )
 
     return verified
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    """判断异常是否为认证失败。
+
+    只能按异常类型判，不能按消息子串猜：`get_share_token` 失败的消息里
+    带 "token" 字样，子串规则会把「分享失效」误报成「cookie 过期」，
+    实测出现过 2 条误报。
+
+    依赖缺失时保守返回 False —— 宁可归为网络/资源问题，也不要
+    在没装 quark_client 的环境里谎报认证失败。
+    """
+    try:
+        from quark_client.exceptions import AuthenticationError
+    except ImportError:
+        return False
+    return isinstance(exc, AuthenticationError)
 
 
 # ---------------------------------------------------------------------------
@@ -563,7 +811,7 @@ def save_share(
     m = re.search(r"/s/([a-zA-Z0-9]+)", share_input)
     share_id = m.group(1) if m else share_input.strip()
 
-    client = _quark_client_cls()(auto_login=False)
+    client = make_quark_client()
 
     target_fid = resolve_or_create_folder(client, folder_name)
 
@@ -629,9 +877,15 @@ def save_share(
 # 6. 健康检查
 # ---------------------------------------------------------------------------
 def get_status() -> Dict[str, Any]:
+    """健康检查。
+
+    ⚠️ 登录态绝不能走 QuarkClient.is_logged_in()——那玩意儿只看本地
+    expires_at，过期就报 false（服务端明明还有效）；更不能用
+    auto_login=True，本地时间戳一过期它就去扫码，status 直接卡死。
+    这里只打只读探针，服务端返回码说了算。
+    """
     ip_info = get_public_ip_info()
-    client = _quark_client_cls()(auto_login=False)
-    logged_in = client.is_logged_in()
+    session = check_quark_session()
 
     def probe(url: str, method: str = "get") -> bool:
         try:
@@ -644,8 +898,17 @@ def get_status() -> Dict[str, Any]:
         "exit_ip": ip_info.get("ip"),
         "city": ip_info.get("city"),
         "org": ip_info.get("org"),
-        "quark_logged_in": logged_in,
-        "quark_config_dir": os.environ.get("QUARK_CONFIG_DIR"),
+        # 兼容老字段：true / false / null（无法判断）
+        "quark_logged_in": session["logged_in"],
+        "quark_login_state": session["state"],      # true | false | unknown
+        "quark_login_reason": session["reason"],    # cookie_expired | no_cookie | network_error | api_error
+        "quark_login_note": session["note"],
+        "quark_cookie_count": session["cookie_count"],
+        "quark_cookie_fields": session["cookie_names"],
+        "quark_local_expires_at": session["local_expires_at"],
+        "quark_local_timestamp": session["local_timestamp"],
+        "quark_local_expired": session["local_expired"],
+        "quark_config_dir": session["config_dir"],
         "alist_online": probe(f"{ALIST_URL}/api/public/settings"),
         "rclone_rc_online": probe(f"{RCLONE_RC_URL}/core/version", "post"),
         "jellyfin_online": probe(f"{JELLYFIN_URL}/System/Info/Public"),
@@ -680,7 +943,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="cmd", metavar="<command>")
 
-    sub.add_parser("status", help="健康检查：出口 IP / 夸克登录 / Alist / rclone / Jellyfin")
+    sub.add_parser("status", help="健康检查：出口 IP / 夸克登录 / Alist / rclone / Jellyfin（只报告，不登录）")
+
+    sub.add_parser(
+        "login",
+        help="扫码登录夸克并写 config/cookies.json（唯一会进入交互式扫码的命令）",
+    )
 
     p_search = sub.add_parser("search", help="搜索夸克分享并校验有效性")
     p_search.add_argument("keyword", help="搜索关键词")
@@ -709,21 +977,45 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_help(sys.stderr)
         return 1
 
-    if args.cmd == "search":
-        raw = search_media(args.keyword)
-        print(json.dumps(verify_and_rank_shares(raw), ensure_ascii=False, indent=2))
-        return 0
-
-    if args.cmd == "save":
-        result = save_share(args.share, args.pwd, args.folder, not args.no_refresh)
+    if args.cmd == "login":
+        # 唯一允许进入交互式扫码的地方。status/search/save 永不触发登录。
+        client = _quark_client_cls()(auto_login=False)
+        cookie_str = client.auth.login(force_relogin=True, use_qr=True)
+        # 扫码拿到的 cookie 会由 quark_client 自己落盘；这里只报长度，不打印值
+        meta = load_cookie_meta()
         print(
             json.dumps(
-                result,
+                {
+                    "login": "ok",
+                    "cookie_len": len(cookie_str or ""),
+                    "cookies_file": meta["cookies_file"],
+                    "cookie_count": meta["cookie_count"],
+                    "expires_at": meta["expires_at_human"],
+                },
                 ensure_ascii=False,
                 indent=2,
             )
         )
-        return 0 if result.get("success") else 1
+        return 0
+
+    if args.cmd == "search":
+        try:
+            raw = search_media(args.keyword)
+            result = verify_and_rank_shares(raw)
+        except RuntimeError as exc:  # 无 cookie / 未配置
+            print(f"[error] {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "save":
+        try:
+            result = save_share(args.share, args.pwd, args.folder, not args.no_refresh)
+        except RuntimeError as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
 
     if args.cmd == "refresh":
         report = refresh_media_pipeline(args.folder)

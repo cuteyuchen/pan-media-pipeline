@@ -598,8 +598,14 @@ sudo chmod +x /usr/local/bin/quark-media
 ### 7.4 夸克登录（扫码）
 
 ```bash
+quark-media login
+```
+
+等价于直接调 `quark_client`：
+
+```bash
 cd /srv/apps/quark-media
-sudo -u $(id -un) QUARK_CONFIG_DIR=/srv/apps/quark-media/config \
+QUARK_CONFIG_DIR=/srv/apps/quark-media/config \
   ./venv/bin/python3 -c "
 from quark_client import QuarkClient
 c = QuarkClient(auto_login=True)
@@ -611,6 +617,35 @@ print('cookies ->', c.auth.login(force_relogin=True, use_qr=True))
 
 > ⏱ 二维码 5 分钟有效。过期就重跑。
 > 登录成功后 cookie 通常能撑 1~3 个月，失效时 `search` 会报认证错误，重扫即可。
+>
+> ⚠️ **只有 `login` 会触发扫码。** `status` / `search` / `save` 都不会，它们只报告状态或直接失败退出。
+
+### ⚠️ 坑：本地 `expires_at` 过期 ≠ 会话失效
+
+`cookies.json` 里有个 `expires_at` 时间戳，`quark_client` 的 `_load_cookies()` 会拿它跟当前时间比，过期就 `return None`，于是 `is_logged_in()` 报 false。
+
+**但夸克服务端根本不看你本地的这个时间戳。** 实测过：`expires_at` 已过期 30 天，同一份 cookie 打 `/file/sort` 依然 `code=0`，正常列出全部目录。
+
+所以正确做法是**以服务端返回码为准**：
+
+| 服务端返回 | 判定 | 处理 |
+|---|---|---|
+| `code == 0` | 已登录 | 正常用，`expires_at` 过期只是提示 |
+| `401` / `403` / `31001` | 真失效 | 重新 `quark-media login` |
+| 连不上 / 超时 | 无法判断 | 报 `unknown`，别误报成未登录 |
+
+`status` 输出里对应三个字段：
+
+```json
+"quark_logged_in": true,
+"quark_login_state": "true",
+"quark_login_reason": null,
+"quark_login_note": "本地 expires_at 已过期，但服务端会话仍然有效"
+```
+
+- `quark_login_state`: `true` / `false` / `unknown`
+- `quark_login_reason`: `null` / `cookie_expired` / `no_cookie` / `network_error`
+- `quark_login_note`: 人话解释，直接看这句就行
 
 ### ✅ 验收
 ```bash
@@ -623,6 +658,11 @@ quark-media status
   "city": "<城市>",
   "org": "<运营商，如 China Unicom>",
   "quark_logged_in": true,
+  "quark_login_state": "true",
+  "quark_login_reason": null,
+  "quark_login_note": null,
+  "quark_cookie_count": 12,
+  "quark_local_expired": false,
   "alist_online": true,
   "rclone_rc_online": true,
   "jellyfin_online": true
@@ -630,6 +670,8 @@ quark-media status
 ```
 
 **`quark_logged_in` 必须 true，`org` 必须是运营商而不是机房。** 这两条不过，后面全白搭。
+
+> `quark_local_expired: true` 但 `quark_logged_in: true` 是**正常状态**，说明本地时间戳旧了但会话还活着，不影响使用。
 
 ---
 
@@ -1014,7 +1056,11 @@ systemd unit 里也可以直接写 `Environment=QUARK_CONFIG_DIR=/srv/apps/quark
 
 > 判断方法：`quark_logged_in: false` 但 `config/cookies.json` 明明存在且没过期 → 十有八九是这个坑。
 >
-> 另一种可能：目录找对了还是 `false`，那就是 cookie 真的过期了，重新扫码登录。
+> 另一种可能：目录找对了还是 `false`，先看 `quark_login_reason`：
+> - `cookie_expired` → 服务端真拒绝，重新 `quark-media login`
+> - `network_error` → 网络问题，别急着重扫
+>
+> ⚠️ 别只看本地 `cookies.json` 的 `expires_at`。那个时间戳过期不代表会话失效，详见 7.4 节。
 
 ### 7.6.8 只用 cron 做 TTL 清理（不跑常驻守护）
 
@@ -1299,7 +1345,10 @@ WebDAV 填法（以 Alist 为例）：
 |---|---|---|
 | `quark-media search` 返回 `[]` | PANSOU_URL 没配 / 实例挂了 | 先 `curl "$PANSOU_URL/api/search?kw=test"` 验证 |
 | `search` 报 `AUTH_TOKEN_MISSING` | 用了 panhunt 直连（已失效） | 改走 PanSou |
-| `quark_logged_in: false` | cookie 过期 | 重跑 7.4 扫码 |
+| `quark_logged_in: false` + `reason: cookie_expired` | 服务端真拒绝（401/31001） | 重跑 `quark-media login` 扫码 |
+| `quark_logged_in: false` + `reason: no_cookie` | 找不到 cookies.json | 检查 `QUARK_CONFIG_DIR`，或先 login |
+| `quark_logged_in: unknown` + `reason: network_error` | 连不上夸克，无法判断 | 查网络，别急着重扫 |
+| `quark_logged_in: true` + `quark_local_expired: true` | **正常**，本地时间戳旧了但会话有效 | 不用管，想更新就重导 cookie |
 | 转存 `success:true` 但网盘里没文件 | `wait_for_completion` 没等 | 检查 `save_result` 里的 task 状态；或稍等再 `refresh` |
 | 网盘有文件，`ls /srv/backups/nas/quark` 看不到 | Alist 缓存 / rclone VFS 缓存 | `quark-media refresh`，或 `curl -X POST localhost:5572/vfs/refresh -d '{"recursive":"true"}'` |
 | 宿主机 `ls` 有，Jellyfin 容器 `ls` 空 | 缺 `rslave` 或启动顺序 | compose 加 `:ro,rslave`，重启 jellyfin |
