@@ -392,6 +392,8 @@ sudo chmod 600 /root/.config/rclone/rclone.conf
 > ```
 
 > 注意 URL 里的路径：`/dav/夸克网盘/视频` 表示只挂载「视频」子目录，这样挂载点里直接就是 `电影/电视剧/综艺`，Jellyfin 配置更干净。如果你想让挂载点包含整个网盘，改成 `/dav/夸克网盘`。
+>
+> ⚠️ 挂载路径只到「视频」时，网盘里其他目录（如照片）在 rclone 挂载点和 Jellyfin 里**都看不到**。用户问「能不能看到网盘里的照片」时：SDK 侧能列能取（整盘权限，`quark_client` 直接 `/file/sort` 遍历），挂载侧不能，除非把 URL 上移到 `/dav/夸克网盘`——那会改动现有影视目录结构，改之前先跟用户确认。
 
 ### ✅ 验收（挂载前先确认 WebDAV 通）
 ```bash
@@ -646,6 +648,10 @@ print('cookies ->', c.auth.login(force_relogin=True, use_qr=True))
 - `quark_login_state`: `true` / `false` / `unknown`
 - `quark_login_reason`: `null` / `cookie_expired` / `no_cookie` / `network_error`
 - `quark_login_note`: 人话解释，直接看这句就行
+
+判定走的是**服务端探针**：直接打 `/file/sort?pdir_fid=0&_size=1`，看返回的 `code`。`cookies.json` 顶层是 `{cookies: [...], timestamp, expires_at}`；这十几条 cookie 里真正管用的是 `__pus`（改坏它就 `HTTP 401 code=31001`），其余字段旧了不影响会话——别拿「本地 `expires_at` 到期」或某个字段看着旧就判失效。
+
+异常分类按**异常类型**、不按消息子串：只有 `quark_client.exceptions.AuthenticationError` 算认证失败，`APIError` / `NetworkError` / `ShareLinkError` 都不算。用 `"token" in str(exc)` 这种子串匹配会误伤——分享 token 失败的消息里也带 token，会把网络/链接错误误报成 cookie 过期。
 
 ### ✅ 验收
 ```bash
